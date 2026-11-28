@@ -23,7 +23,10 @@ function authFetch(input: any, init?: any): Promise<Response> {
       } catch {
         // تجاهل
       }
-      location.reload();
+      // أعد التحميل فقط إن كانت هناك جلسة قائمة انتهت (توكن موجود عند الطلب)؛
+      // أما بلا توكن (صفحة الدخول) فلا إعادة تحميل إطلاقًا — وإلا دخلت الصفحة
+      // في حلقة تحديث لا تنتهي: تحميل ← 401 ← تحديث ← تحميل…
+      if (token) location.reload();
     }
     return res;
   });

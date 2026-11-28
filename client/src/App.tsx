@@ -24,7 +24,7 @@ const NAV: [string,string][] = [["dashboard","لوحة التحكم"],["projects
 export function App() {
   const [user, setUser] = useState<User | null>(() => { try { const s = localStorage.getItem("nzm1-user"); return s ? JSON.parse(s) as User : null; } catch { return null; } });
   const [screen, setScreen] = useState("dashboard");
-  const boot = useQuery({ queryKey: ["bootstrap"], queryFn: () => api.bootstrap({}) });
+  const boot = useQuery({ queryKey: ["bootstrap"], queryFn: () => api.bootstrap({}), enabled: !!user });
 
   if (!user) return <Login onLogin={(u)=>{ setUser(u); localStorage.setItem("nzm1-user", JSON.stringify(u)); }} />;
 
