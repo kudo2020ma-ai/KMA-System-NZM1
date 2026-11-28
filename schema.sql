@@ -1,191 +1,280 @@
--- نظام 1 — جداول Neon Postgres (قاعدة neondb).
--- تُنفَّذ مرة واحدة (idempotent). كل الجداول مسبوقة بـ nzm1_ ومنفصلة تمامًا
--- عن kma_records وmshry_records — لا تقرأ ولا تكتب فيهما.
--- كلمات المرور مجزأة scrypt في nzm1_users.password_hash (لا نص صريح أبدًا).
+-- النظام المدمج — جداول Neon Postgres (قاعدة neondb).
+-- تُنفَّذ مرة واحدة (idempotent). كل الجداول مسبوقة بـ mrg_ ومنفصلة تمامًا
+-- عن kma_records وmshry_records وnzm1_* — لا تقرأ ولا تكتب فيها.
+-- كلمات المرور مجزأة scrypt في mrg_users.password_hash (لا نص صريح أبدًا)،
+-- والصيغة scrypt:<salt hex>:<hash hex> كما في المساحة المدمجة.
+-- جدولا sessions وentries محذوفان (انظر server/src/schema.ts):
+--   sessions استُبدل بـ JWT + عمود rev؛ وentries أسقطته المساحة في 0002
+--   ولم يُستخدم في أي أكشن.
 
-CREATE TABLE IF NOT EXISTS nzm1_users (
+CREATE TABLE IF NOT EXISTS mrg_users (
   id SERIAL PRIMARY KEY,
   username TEXT NOT NULL UNIQUE,
   password_hash TEXT NOT NULL,
-  name TEXT NOT NULL,
-  role TEXT NOT NULL DEFAULT 'gm',
+  full_name TEXT NOT NULL,
+  role TEXT NOT NULL,
   phone TEXT NOT NULL DEFAULT '',
-  active INTEGER NOT NULL DEFAULT 1,
+  permissions TEXT NOT NULL DEFAULT '[]',
+  active BOOLEAN NOT NULL DEFAULT TRUE,
   rev INTEGER NOT NULL DEFAULT 1,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
-CREATE TABLE IF NOT EXISTS nzm1_clients (
+CREATE TABLE IF NOT EXISTS mrg_clients (
   id SERIAL PRIMARY KEY,
   name TEXT NOT NULL,
   phone TEXT NOT NULL DEFAULT '',
-  city TEXT NOT NULL DEFAULT '',
+  tax_number TEXT NOT NULL DEFAULT '',
   address TEXT NOT NULL DEFAULT '',
-  notes TEXT NOT NULL DEFAULT '',
+  opening_balance DOUBLE PRECISION NOT NULL DEFAULT 0,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
-CREATE TABLE IF NOT EXISTS nzm1_projects (
+CREATE TABLE IF NOT EXISTS mrg_projects (
   id SERIAL PRIMARY KEY,
-  number TEXT NOT NULL,
-  client_id INTEGER,
-  client_name TEXT NOT NULL,
-  client_phone TEXT NOT NULL DEFAULT '',
-  title TEXT NOT NULL,
-  city TEXT NOT NULL DEFAULT '',
+  serial TEXT NOT NULL UNIQUE,
+  client_id INTEGER NOT NULL,
+  type TEXT NOT NULL DEFAULT '',
   address TEXT NOT NULL DEFAULT '',
   description TEXT NOT NULL DEFAULT '',
-  stage TEXT NOT NULL DEFAULT 'intake',
-  technician_id INTEGER,
-  technician_name TEXT NOT NULL DEFAULT '',
-  manager_notes TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'new',
+  site_report TEXT NOT NULL DEFAULT '',
+  inspection_reason TEXT NOT NULL DEFAULT '',
+  decided_by_name TEXT NOT NULL DEFAULT '',
+  decided_at TIMESTAMPTZ,
+  created_by INTEGER NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS mrg_assignments (
+  id SERIAL PRIMARY KEY,
+  project_id INTEGER NOT NULL,
+  technician_id INTEGER NOT NULL,
+  accepted_at TIMESTAMPTZ,
+  accepted_name TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS mrg_site_media (
+  id SERIAL PRIMARY KEY,
+  project_id INTEGER NOT NULL,
+  blob_key TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  file_name TEXT NOT NULL DEFAULT '',
+  mime_type TEXT NOT NULL DEFAULT '',
+  uploaded_by INTEGER NOT NULL DEFAULT 0,
+  uploaded_by_name TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS mrg_items (
+  id SERIAL PRIMARY KEY,
+  code TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  unit TEXT NOT NULL DEFAULT 'حبة',
+  sale_price DOUBLE PRECISION NOT NULL DEFAULT 0,
+  cost_price DOUBLE PRECISION NOT NULL DEFAULT 0,
+  stock DOUBLE PRECISION NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS mrg_quotations (
+  id SERIAL PRIMARY KEY,
+  serial TEXT NOT NULL UNIQUE,
+  revision TEXT NOT NULL DEFAULT 'R1',
+  superseded_by INTEGER,
+  project_id INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'draft',
+  tax_rate DOUBLE PRECISION NOT NULL DEFAULT 15,
+  subtotal DOUBLE PRECISION NOT NULL DEFAULT 0,
+  maintenance_included BOOLEAN NOT NULL DEFAULT FALSE,
+  maintenance_type TEXT NOT NULL DEFAULT '',
+  maintenance_amount DOUBLE PRECISION NOT NULL DEFAULT 0,
+  maintenance_months INTEGER NOT NULL DEFAULT 0,
+  tax_amount DOUBLE PRECISION NOT NULL DEFAULT 0,
+  total DOUBLE PRECISION NOT NULL DEFAULT 0,
+  client_note TEXT NOT NULL DEFAULT '',
+  gm_reason TEXT NOT NULL DEFAULT '',
+  created_by INTEGER NOT NULL DEFAULT 0,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
-CREATE TABLE IF NOT EXISTS nzm1_quotations (
-  id SERIAL PRIMARY KEY,
-  number TEXT NOT NULL,
-  project_id INTEGER,
-  client_name TEXT NOT NULL,
-  title TEXT NOT NULL DEFAULT '',
-  subtotal DOUBLE PRECISION NOT NULL DEFAULT 0,
-  vat_rate DOUBLE PRECISION NOT NULL DEFAULT 15,
-  vat_amount DOUBLE PRECISION NOT NULL DEFAULT 0,
-  total DOUBLE PRECISION NOT NULL DEFAULT 0,
-  status TEXT NOT NULL DEFAULT 'draft',
-  revision TEXT NOT NULL DEFAULT 'R1',
-  has_maintenance INTEGER NOT NULL DEFAULT 0,
-  maintenance_amount DOUBLE PRECISION NOT NULL DEFAULT 0,
-  notes TEXT NOT NULL DEFAULT '',
-  gm_reason TEXT NOT NULL DEFAULT '',
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE TABLE IF NOT EXISTS nzm1_quotation_items (
+CREATE TABLE IF NOT EXISTS mrg_quotation_items (
   id SERIAL PRIMARY KEY,
   quotation_id INTEGER NOT NULL,
-  description TEXT NOT NULL,
-  qty DOUBLE PRECISION NOT NULL DEFAULT 1,
-  unit_price DOUBLE PRECISION NOT NULL DEFAULT 0,
-  total DOUBLE PRECISION NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS nzm1_material_issues (
-  id SERIAL PRIMARY KEY,
-  project_id INTEGER,
-  quotation_id INTEGER,
-  item_name TEXT NOT NULL,
-  ordered_qty DOUBLE PRECISION NOT NULL DEFAULT 0,
-  issued_qty DOUBLE PRECISION NOT NULL DEFAULT 0,
-  returned_qty DOUBLE PRECISION NOT NULL DEFAULT 0,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE TABLE IF NOT EXISTS nzm1_material_returns (
-  id SERIAL PRIMARY KEY,
-  project_id INTEGER,
-  client_name TEXT NOT NULL DEFAULT '',
-  item_name TEXT NOT NULL,
+  item_id INTEGER,
+  name TEXT NOT NULL,
+  unit TEXT NOT NULL DEFAULT '',
   qty DOUBLE PRECISION NOT NULL DEFAULT 0,
-  unit_price DOUBLE PRECISION NOT NULL DEFAULT 0,
-  total DOUBLE PRECISION NOT NULL DEFAULT 0,
-  notes TEXT NOT NULL DEFAULT '',
+  unit_price DOUBLE PRECISION NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS mrg_disbursements (
+  id SERIAL PRIMARY KEY,
+  quotation_id INTEGER NOT NULL,
+  quotation_item_id INTEGER NOT NULL,
+  qty DOUBLE PRECISION NOT NULL,
+  created_by INTEGER NOT NULL DEFAULT 0,
+  created_by_name TEXT NOT NULL DEFAULT '',
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
-CREATE TABLE IF NOT EXISTS nzm1_invoices (
+CREATE TABLE IF NOT EXISTS mrg_material_returns (
   id SERIAL PRIMARY KEY,
-  number TEXT NOT NULL,
-  project_id INTEGER,
+  quotation_id INTEGER NOT NULL,
+  quotation_item_id INTEGER NOT NULL,
+  qty DOUBLE PRECISION NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  created_by INTEGER NOT NULL DEFAULT 0,
+  created_by_name TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS mrg_contracts (
+  id SERIAL PRIMARY KEY,
+  serial TEXT NOT NULL UNIQUE,
   quotation_id INTEGER,
-  client_name TEXT NOT NULL,
-  subtotal DOUBLE PRECISION NOT NULL DEFAULT 0,
-  vat_amount DOUBLE PRECISION NOT NULL DEFAULT 0,
-  total DOUBLE PRECISION NOT NULL DEFAULT 0,
-  paid DOUBLE PRECISION NOT NULL DEFAULT 0,
-  status TEXT NOT NULL DEFAULT 'unpaid',
+  project_id INTEGER,
+  type TEXT NOT NULL DEFAULT 'عقد صيانة',
+  title TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'prepared',
+  auto_created BOOLEAN NOT NULL DEFAULT FALSE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
-CREATE TABLE IF NOT EXISTS nzm1_payments (
+CREATE TABLE IF NOT EXISTS mrg_payments (
   id SERIAL PRIMARY KEY,
-  project_id INTEGER,
+  client_id INTEGER NOT NULL,
+  quotation_id INTEGER,
   invoice_id INTEGER,
-  client_name TEXT NOT NULL DEFAULT '',
-  amount DOUBLE PRECISION NOT NULL DEFAULT 0,
-  kind TEXT NOT NULL DEFAULT 'collection',
-  method TEXT NOT NULL DEFAULT 'تحويل بنكي',
-  notes TEXT NOT NULL DEFAULT '',
-  date_str TEXT NOT NULL DEFAULT '',
+  amount DOUBLE PRECISION NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'settlement',
+  note TEXT NOT NULL DEFAULT '',
+  created_by INTEGER NOT NULL DEFAULT 0,
+  created_by_name TEXT NOT NULL DEFAULT '',
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
-CREATE TABLE IF NOT EXISTS nzm1_contracts (
+CREATE TABLE IF NOT EXISTS mrg_finance_entries (
   id SERIAL PRIMARY KEY,
-  number TEXT NOT NULL,
-  project_id INTEGER,
-  client_name TEXT NOT NULL DEFAULT '',
-  title TEXT NOT NULL DEFAULT 'عقد صيانة',
-  amount DOUBLE PRECISION NOT NULL DEFAULT 0,
-  start_date TEXT NOT NULL DEFAULT '',
-  end_date TEXT NOT NULL DEFAULT '',
-  status TEXT NOT NULL DEFAULT 'active',
+  kind TEXT NOT NULL,
+  account TEXT NOT NULL DEFAULT 'bank',
+  amount DOUBLE PRECISION NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  entry_date TEXT NOT NULL,
+  created_by INTEGER NOT NULL DEFAULT 0,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
-CREATE TABLE IF NOT EXISTS nzm1_accounts (
+CREATE TABLE IF NOT EXISTS mrg_employees (
+  id SERIAL PRIMARY KEY,
+  name TEXT NOT NULL,
+  job TEXT NOT NULL DEFAULT '',
+  phone TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS mrg_leaves (
+  id SERIAL PRIMARY KEY,
+  employee_id INTEGER NOT NULL,
+  from_date TEXT NOT NULL,
+  to_date TEXT NOT NULL,
+  type TEXT NOT NULL DEFAULT 'سنوية',
+  note TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS mrg_notifications (
+  id SERIAL PRIMARY KEY,
+  user_id INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL DEFAULT '',
+  read BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS mrg_audit_log (
+  id SERIAL PRIMARY KEY,
+  user_id INTEGER,
+  username TEXT NOT NULL DEFAULT '',
+  action TEXT NOT NULL,
+  details TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS mrg_settings (
+  id INTEGER PRIMARY KEY,
+  company_name TEXT NOT NULL DEFAULT 'شركة بصمة المشاعر المتطورة',
+  owner_name TEXT NOT NULL DEFAULT '',
+  owner_phone TEXT NOT NULL DEFAULT '',
+  tax_number TEXT NOT NULL DEFAULT '',
+  cr_number TEXT NOT NULL DEFAULT '4031264916',
+  city TEXT NOT NULL DEFAULT '',
+  district TEXT NOT NULL DEFAULT '',
+  street TEXT NOT NULL DEFAULT '',
+  building TEXT NOT NULL DEFAULT '',
+  postal_code TEXT NOT NULL DEFAULT '',
+  sub_number TEXT NOT NULL DEFAULT '',
+  currency TEXT NOT NULL DEFAULT 'ر.س',
+  tax_rate DOUBLE PRECISION NOT NULL DEFAULT 15,
+  setup_code_hash TEXT NOT NULL DEFAULT '',
+  opening_bank DOUBLE PRECISION NOT NULL DEFAULT 0,
+  opening_cash DOUBLE PRECISION NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS mrg_counters (
+  name TEXT PRIMARY KEY,
+  value INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS mrg_accounts (
   id SERIAL PRIMARY KEY,
   code TEXT NOT NULL UNIQUE,
   name TEXT NOT NULL,
-  type TEXT NOT NULL DEFAULT 'asset'
+  type TEXT NOT NULL DEFAULT 'asset',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
-CREATE TABLE IF NOT EXISTS nzm1_journal (
+CREATE TABLE IF NOT EXISTS mrg_journal_entries (
   id SERIAL PRIMARY KEY,
-  date_str TEXT NOT NULL DEFAULT '',
-  description TEXT NOT NULL,
+  entry_date TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
   account_code TEXT NOT NULL,
   account_name TEXT NOT NULL DEFAULT '',
   debit DOUBLE PRECISION NOT NULL DEFAULT 0,
   credit DOUBLE PRECISION NOT NULL DEFAULT 0,
-  project_id INTEGER,
   ref_type TEXT NOT NULL DEFAULT '',
+  ref_id INTEGER,
+  created_by INTEGER NOT NULL DEFAULT 0,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
-CREATE TABLE IF NOT EXISTS nzm1_visits (
+CREATE TABLE IF NOT EXISTS mrg_invoices (
   id SERIAL PRIMARY KEY,
+  serial TEXT NOT NULL UNIQUE,
+  quotation_id INTEGER NOT NULL UNIQUE,
   project_id INTEGER NOT NULL,
-  technician_name TEXT NOT NULL DEFAULT '',
-  findings TEXT NOT NULL DEFAULT '',
-  recommendation TEXT NOT NULL DEFAULT '',
+  client_id INTEGER NOT NULL,
+  subtotal DOUBLE PRECISION NOT NULL DEFAULT 0,
+  maintenance_amount DOUBLE PRECISION NOT NULL DEFAULT 0,
+  tax_rate DOUBLE PRECISION NOT NULL DEFAULT 15,
+  tax_amount DOUBLE PRECISION NOT NULL DEFAULT 0,
+  total DOUBLE PRECISION NOT NULL DEFAULT 0,
+  created_by INTEGER NOT NULL DEFAULT 0,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE TABLE IF NOT EXISTS nzm1_notifications (
-  id SERIAL PRIMARY KEY,
-  title TEXT NOT NULL,
-  body TEXT NOT NULL DEFAULT '',
-  target_role TEXT NOT NULL DEFAULT '',
-  project_id INTEGER,
-  is_read INTEGER NOT NULL DEFAULT 0,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE TABLE IF NOT EXISTS nzm1_settings (
-  id SERIAL PRIMARY KEY,
-  key TEXT NOT NULL UNIQUE,
-  value TEXT NOT NULL DEFAULT ''
 );
 
 -- فهارس مساعدة للاستعلامات الشائعة
-CREATE INDEX IF NOT EXISTS idx_nzm1_projects_client ON nzm1_projects (client_id);
-CREATE INDEX IF NOT EXISTS idx_nzm1_projects_stage ON nzm1_projects (stage);
-CREATE INDEX IF NOT EXISTS idx_nzm1_quotations_project ON nzm1_quotations (project_id);
-CREATE INDEX IF NOT EXISTS idx_nzm1_quotation_items_q ON nzm1_quotation_items (quotation_id);
-CREATE INDEX IF NOT EXISTS idx_nzm1_issues_quotation ON nzm1_material_issues (quotation_id);
-CREATE INDEX IF NOT EXISTS idx_nzm1_issues_project ON nzm1_material_issues (project_id);
-CREATE INDEX IF NOT EXISTS idx_nzm1_invoices_client ON nzm1_invoices (client_name);
-CREATE INDEX IF NOT EXISTS idx_nzm1_journal_account ON nzm1_journal (account_code);
-CREATE INDEX IF NOT EXISTS idx_nzm1_payments_invoice ON nzm1_payments (invoice_id);
+CREATE INDEX IF NOT EXISTS idx_mrg_projects_client ON mrg_projects (client_id);
+CREATE INDEX IF NOT EXISTS idx_mrg_projects_status ON mrg_projects (status);
+CREATE INDEX IF NOT EXISTS idx_mrg_assignments_project ON mrg_assignments (project_id);
+CREATE INDEX IF NOT EXISTS idx_mrg_assignments_tech ON mrg_assignments (technician_id);
+CREATE INDEX IF NOT EXISTS idx_mrg_quotations_project ON mrg_quotations (project_id);
+CREATE INDEX IF NOT EXISTS idx_mrg_quotation_items_q ON mrg_quotation_items (quotation_id);
+CREATE INDEX IF NOT EXISTS idx_mrg_disbursements_q ON mrg_disbursements (quotation_id);
+CREATE INDEX IF NOT EXISTS idx_mrg_returns_q ON mrg_material_returns (quotation_id);
+CREATE INDEX IF NOT EXISTS idx_mrg_invoices_client ON mrg_invoices (client_id);
+CREATE INDEX IF NOT EXISTS idx_mrg_journal_account ON mrg_journal_entries (account_code);
+CREATE INDEX IF NOT EXISTS idx_mrg_payments_invoice ON mrg_payments (invoice_id);
+CREATE INDEX IF NOT EXISTS idx_mrg_notifications_user ON mrg_notifications (user_id);

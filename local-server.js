@@ -1,7 +1,7 @@
-// نظام 1 — خادم اختبار محلي يحاكي Vercel.
+// النظام المدمج — خادم اختبار محلي يحاكي Vercel.
 // يقدّم الملفات الثابتة من الجذر ويوجّه /api/* إلى معالجات api/*.js.
 // للاختبار فقط — لا يُنشر.
-// الاستخدام: node local-server.js  (المنفذ: NZM1_TEST_PORT أو 8931)
+// الاستخدام: node local-server.js  (المنفذ: MRG_TEST_PORT أو 8932)
 // أو: const { createServer } = require("./local-server"); (لاختبار داخل العملية)
 const http = require("http");
 const fs = require("fs");
@@ -43,9 +43,9 @@ function createServer() {
 }
 
 if (require.main === module) {
-  const PORT = Number(process.env.NZM1_TEST_PORT || 8931);
+  const PORT = Number(process.env.MRG_TEST_PORT || 8932);
   createServer().listen(PORT, "127.0.0.1", () => {
-    console.log(`nzm1 local test server on http://127.0.0.1:${PORT}`);
+    console.log(`mrg local test server on http://127.0.0.1:${PORT}`);
   });
 }
 
