@@ -1,5 +1,5 @@
-// نظام 1 — تجميع الأكشنات للـ API بلا خادم.
-// يحوّل server/src/actions.ts (TypeScript + Drizzle) إلى api/nzm1-actions.js
+// النظام المدمج — تجميع الأكشنات للـ API بلا خادم.
+// يحوّل server/src/actions.ts (TypeScript + Drizzle) إلى api/mrg-actions.js
 // (CommonJS يعمل على Node في Vercel). الحزم الخارجية تبقى require في وقت التشغيل
 // وتُثبَّت من package.json الجذري: drizzle-orm, zod, @vercel/postgres.
 // يُشغَّل من جذر المشروع: bun run server/build.mjs
@@ -11,11 +11,11 @@ const result = await Bun.build({
   outdir: "./api",
   target: "node",
   format: "cjs",
-  naming: "nzm1-actions.js",
+  naming: "mrg-actions.js",
   external: ["drizzle-orm", "drizzle-orm/pg-core", "drizzle-orm/vercel-postgres", "zod", "@vercel/postgres"],
 });
 if (!result.success) {
   for (const log of result.logs) console.error(log);
   throw new Error("server build failed; see logged diagnostics");
 }
-console.log("server compiled -> api/nzm1-actions.js");
+console.log("server compiled -> api/mrg-actions.js");
