@@ -1,0 +1,48 @@
+@import url('https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800;900&display=swap');
+@import "tailwindcss";
+@import "tailwindcss-safe-area";
+
+@theme {
+  --text-xs: 12px; --text-xs--line-height: 16px;
+  --text-sm: 14px; --text-sm--line-height: 20px;
+  --text-base: 16px; --text-base--line-height: 24px;
+  --text-lg: 18px; --text-lg--line-height: 28px;
+  --text-xl: 20px; --text-xl--line-height: 28px;
+  --text-2xl: 24px; --text-2xl--line-height: 32px;
+  --text-3xl: 30px; --text-3xl--line-height: 36px;
+}
+
+:root {
+  color-scheme: light;
+  --bg: #F7F5F0;
+  --surface: #FFFFFF;
+  --surface2: #EFEAE0;
+  --text: #1A2332;
+  --dim: #6B7280;
+  --border: #DDD6C8;
+  --accent: #0F2040;
+  --gold: #C5A880;
+  --gold-dark: #9A7F52;
+  --radius: 14px;
+  --space-surface: var(--surface);
+  --space-surface-alt: var(--surface2);
+  --space-muted: var(--dim);
+  --space-border: var(--border);
+  --space-accent: var(--accent);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --bg: #0B1526; --surface: #13233F; --surface2: #1A2E52;
+    --text: #F0EBDD; --dim: #9AA5B8; --border: #2A3D63; --accent: #C5A880; --gold: #C5A880;
+  }
+}
+html { direction: rtl; }
+body { font-family: 'Cairo', system-ui, 'Segoe UI', Tahoma, sans-serif; }
+@layer base {
+  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) { min-height: 2.25rem; }
+}
+@media print {
+  .no-print { display: none !important; }
+  body { background: #fff !important; }
+}
