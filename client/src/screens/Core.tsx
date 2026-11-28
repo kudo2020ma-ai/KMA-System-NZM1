@@ -1,0 +1,1126 @@
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+Bell,
+Camera,
+CheckCircle2,
+ClipboardList,
+FileText,
+MapPin,
+Phone,
+Plus,
+Send,
+Trash2,
+Upload,
+UserPlus,
+Users,
+Video,
+Wallet,
+XCircle,
+} from "lucide-react";
+import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
+import type { Actions } from "../../../server/src/actions";
+import { api, type ApiResponse } from "../api";
+import {
+PROJECT_STATUS,
+errMsg,
+fmt,
+fmtDateTime,
+useDenied,
+waLink,
+type ScreenKey,
+} from "../lib";
+import {
+Badge,
+Btn,
+Confirm,
+EmptyState,
+ErrorBox,
+Field,
+LoadingBox,
+Modal,
+fileToBase64,
+inputCls,
+useCan,
+useSession,
+} from "../ui";
+
+const FIELDS = actionFields<typeof Actions>();
+
+type ProjectsData = ApiResponse<typeof api, "listProjects">;
+export type ProjectRow = ProjectsData["projects"][number];
+type ClientsData = ApiResponse<typeof api, "listClients">;
+type ClientRow = ClientsData["clients"][number];
+
+// ================================================================ dashboard
+const STAGES = [
+  { key: "s1", num: "١", label: "الاستقبال" },
+  { key: "s2", num: "٢", label: "إسناد الفني" },
+  { key: "s3", num: "٣", label: "اعتماد الفني" },
+  { key: "s4", num: "٤", label: "المعاينة" },
+  { key: "s5", num: "٥", label: "قرار مدير المشاريع" },
+  { key: "s6", num: "٦", label: "عرض السعر" },
+  { key: "s7", num: "٧", label: "قبول العميل" },
+  { key: "s8", num: "٨", label: "اعتماد المدير العام" },
+  { key: "s9", num: "٩", label: "اكتمال المواد" },
+  { key: "s10", num: "١٠", label: "الفاتورة" },
+] as const;
+
+export function Dashboard({ go }: { go: (s: ScreenKey) => void }) {
+  const { token } = useSession();
+  const canAccounts = useCan("accounts");
+  const denied = useDenied();
+  const q = useQuery({
+    queryKey: ["dashboard"],
+    queryFn: () => api.getDashboard({ token }),
+  });
+  useEffect(() => {
+    if (q.isError) denied.report(q.error);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [q.isError]);
+  if (q.isLoading) return <LoadingBox />;
+  if (q.isError) return <ErrorBox message={errMsg(q.error)} />;
+  const d = q.data;
+  if (!d) return <EmptyState text="لا توجد بيانات" />;
+  return (
+    <div className="space-y-5">
+      <div className="rounded-2xl bg-[var(--navy)] p-5 text-white shadow">
+        <h2 className="mb-4 text-lg font-bold text-[var(--gold)]">
+          خط سير المشاريع — المراحل العشر
+        </h2>
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5 xl:grid-cols-10">
+          {STAGES.map((s) => (
+            <div
+              key={s.key}
+              className="rounded-xl bg-[var(--navy-2)] p-3 text-center"
+            >
+              <div className="text-sm font-bold text-[var(--gold)]">{s.num}</div>
+              <div className="text-3xl font-bold">{d.stageCounts[s.key]}</div>
+              <div className="mt-1 text-xs leading-5 text-slate-300">{s.label}</div>
+            </div>
+          ))}
+        </div>
+        <div className="mt-3 flex flex-wrap gap-2 text-sm">
+          <span className="rounded-full bg-emerald-700/60 px-3 py-1">
+            مغلق: {d.stageCounts.closed}
+          </span>
+          <span className="rounded-full bg-red-800/70 px-3 py-1">
+            مرفوض: {d.stageCounts.rejected}
+          </span>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <StatCard
+          icon={<Users size={20} />}
+          label="العملاء"
+          value={String(d.clientsCount)}
+          onClick={() => go("projects")}
+        />
+        <StatCard
+          icon={<ClipboardList size={20} />}
+          label="المشاريع"
+          value={String(d.projectsCount)}
+          onClick={() => go("projects")}
+        />
+        <StatCard
+          icon={<FileText size={20} />}
+          label="عروض الأسعار"
+          value={String(d.quotationsCount)}
+          onClick={() => go("quotations")}
+        />
+        <StatCard
+          icon={<Wallet size={20} />}
+          label="إجمالي مديونيات العملاء"
+          value={fmt(d.totalDebts)}
+          onClick={() => go("reports")}
+        />
+        <StatCard
+          icon={<CheckCircle2 size={20} />}
+          label="بانتظار تعميد المدير العام"
+          value={String(d.pendingGm)}
+          onClick={() => go("approval")}
+        />
+        <StatCard
+          icon={<Wallet size={20} />}
+          label="بانتظار الاعتماد المالي"
+          value={String(d.pendingFinancial)}
+          onClick={() => go("finance_approval")}
+        />
+        <StatCard
+          icon={<ClipboardList size={20} />}
+          label="مهامي بانتظار الاعتماد"
+          value={String(d.myPendingTasks)}
+          onClick={() => go("my_tasks")}
+        />
+        <StatCard
+          icon={<Bell size={20} />}
+          label="إشعارات غير مقروءة"
+          value={String(d.unread)}
+          onClick={() => go("notifications")}
+        />
+      </div>
+      {canAccounts && (
+        <p className="text-sm text-[var(--dim)]">
+          الأرقام المالية محدثة لحظيًا من قاعدة البيانات المشتركة — كل ما يُسجَّل
+          من أي مستخدم يظهر هنا مباشرة.
+        </p>
+      )}
+    </div>
+  );
+}
+
+function StatCard({
+  icon,
+  label,
+  value,
+  onClick,
+}: {
+  icon: React.ReactNode;
+  label: string;
+  value: string;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 text-right shadow-sm transition hover:border-[var(--gold)]"
+    >
+      <div className="mb-2 flex items-center gap-2 text-[var(--gold)]">
+        {icon}
+        <span className="text-sm text-[var(--dim)]">{label}</span>
+      </div>
+      <div className="text-2xl font-bold">{value}</div>
+    </button>
+  );
+}
+
+// ================================================================ media
+export function ProjectMedia({
+  projectId,
+  canUpload,
+}: {
+  projectId: number;
+  canUpload: boolean;
+}) {
+  const { token } = useSession();
+  const qc = useQueryClient();
+  const [uploading, setUploading] = useState(false);
+  const [uploadError, setUploadError] = useState("");
+  const photoRef = useRef<HTMLInputElement>(null);
+  const videoRef = useRef<HTMLInputElement>(null);
+  const q = useQuery({
+    queryKey: ["media", projectId],
+    queryFn: () => api.listSiteMedia({ token, projectId }),
+  });
+  const del = useMutation({
+    mutationFn: async (mediaId: number) =>
+      await api.deleteSiteMedia({ token, mediaId }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["media", projectId] });
+      void qc.invalidateQueries();
+    },
+  });
+
+  const upload = async (file: File, kind: "photo" | "video") => {
+    setUploadError("");
+    if (file.size > 20 * 1024 * 1024) {
+      setUploadError("حجم الملف يتجاوز 20 ميجابايت");
+      return;
+    }
+    setUploading(true);
+    try {
+      const dataBase64 = await fileToBase64(file);
+      await api.uploadSiteMedia({
+        token,
+        projectId,
+        kind,
+        fileName: file.name,
+        mimeType: file.type,
+        dataBase64,
+      });
+      void qc.invalidateQueries({ queryKey: ["media", projectId] });
+      void qc.invalidateQueries();
+    } catch (e) {
+      setUploadError(errMsg(e));
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  return (
+    <div>
+      {canUpload && (
+        <div className="mb-3 flex flex-wrap gap-2">
+          <input
+            ref={photoRef}
+            type="file"
+            accept="image/*"
+            capture="environment"
+            className="hidden"
+            aria-label="رفع صورة من الموقع"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) void upload(f, "photo");
+              e.target.value = "";
+            }}
+          />
+          <input
+            ref={videoRef}
+            type="file"
+            accept="video/*"
+            capture="environment"
+            className="hidden"
+            aria-label="رفع فيديو من الموقع"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) void upload(f, "video");
+              e.target.value = "";
+            }}
+          />
+          <Btn variant="gold" onClick={() => photoRef.current?.click()} disabled={uploading}>
+            <Camera size={16} /> تصوير / رفع صورة
+          </Btn>
+          <Btn variant="soft" onClick={() => videoRef.current?.click()} disabled={uploading}>
+            <Video size={16} /> رفع فيديو
+          </Btn>
+          {uploading && <span className="text-sm text-[var(--dim)]">جارٍ الرفع…</span>}
+        </div>
+      )}
+      {uploadError && <ErrorBox message={uploadError} />}
+      {q.isLoading && <LoadingBox />}
+      {q.data && q.data.media.length === 0 && (
+        <EmptyState text="لا توجد صور أو فيديو للموقع بعد" />
+      )}
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+        {q.data?.media.map((m) => (
+          <figure
+            key={m.id}
+            className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]"
+          >
+            {m.kind === "photo" ? (
+              <img src={m.url} alt={m.fileName || "صورة موقع"} className="h-36 w-full object-cover" />
+            ) : (
+              <video src={m.url} controls className="h-36 w-full object-cover" />
+            )}
+            <figcaption className="flex items-center justify-between gap-1 p-2 text-xs text-[var(--dim)]">
+              <span>
+                {m.uploadedByName} — {fmtDateTime(m.createdAt)}
+              </span>
+              <button
+                type="button"
+                aria-label="حذف الملف"
+                className="text-[var(--danger)]"
+                onClick={() => del.mutate(m.id)}
+              >
+                <Trash2 size={15} />
+              </button>
+            </figcaption>
+          </figure>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// ================================================================ clients
+export function Clients() {
+  const { token } = useSession();
+  const qc = useQueryClient();
+  const clientsQ = useQuery({
+    queryKey: ["clients"],
+    queryFn: () => api.listClients({ token }),
+  });
+  const [clientModal, setClientModal] = useState<ClientRow | "new" | null>(null);
+  const [confirmDel, setConfirmDel] = useState<ClientRow | null>(null);
+  const delClient = useMutation({
+    mutationFn: async (id: number) => await api.deleteClient({ token, id }),
+    onSuccess: () => {
+      void qc.invalidateQueries();
+      setConfirmDel(null);
+    },
+  });
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center justify-between">
+        <h2 className="text-lg font-bold">العملاء</h2>
+        <Btn variant="gold" onClick={() => setClientModal("new")}>
+          <Plus size={16} /> عميل جديد
+        </Btn>
+      </div>
+      {clientsQ.isLoading && <LoadingBox />}
+      {clientsQ.isError && <ErrorBox message={errMsg(clientsQ.error)} />}
+      {clientsQ.data && clientsQ.data.clients.length === 0 && (
+        <EmptyState text="لا يوجد عملاء بعد — سجّل أول عميل عند قدومه" />
+      )}
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+        {clientsQ.data?.clients.map((c) => (
+          <div
+            key={c.id}
+            className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <div className="font-bold">{c.name}</div>
+                <div className="mt-1 space-y-0.5 text-sm text-[var(--dim)]">
+                  {c.phone && (
+                    <div className="flex items-center gap-1">
+                      <Phone size={13} /> <span dir="ltr">{c.phone}</span>
+                    </div>
+                  )}
+                  {c.address && (
+                    <div className="flex items-center gap-1">
+                      <MapPin size={13} /> {c.address}
+                    </div>
+                  )}
+                  {c.taxNumber && <div>رقم ضريبي: {c.taxNumber}</div>}
+                  {c.openingBalance !== 0 && (
+                    <div>رصيد افتتاحي: {fmt(c.openingBalance)}</div>
+                  )}
+                </div>
+              </div>
+              <div className="flex gap-1">
+                <Btn variant="soft" onClick={() => setClientModal(c)} ariaLabel="تعديل العميل">
+                  تعديل
+                </Btn>
+                <Btn
+                  variant="soft"
+                  onClick={() => setConfirmDel(c)}
+                  ariaLabel="حذف العميل"
+                >
+                  <Trash2 size={15} />
+                </Btn>
+              </div>
+            </div>
+          </div>
+        ))}
+      </div>
+      {clientModal && (
+        <ClientForm
+          row={clientModal === "new" ? null : clientModal}
+          onClose={() => setClientModal(null)}
+        />
+      )}
+      {confirmDel && (
+        <Confirm
+          text={`حذف العميل «${confirmDel.name}» نهائيًا من قاعدة البيانات المشتركة؟ لا يمكن حذف عميل لديه مشاريع مسجلة.`}
+          confirmLabel="حذف نهائي"
+          onCancel={() => setConfirmDel(null)}
+          onConfirm={() => delClient.mutate(confirmDel.id)}
+          busy={delClient.isPending}
+        />
+      )}
+    </div>
+  );
+}
+
+// ================================================================ projects
+export function Projects() {
+  const { token } = useSession();
+  const qc = useQueryClient();
+  const clientsQ = useQuery({
+    queryKey: ["clients"],
+    queryFn: () => api.listClients({ token }),
+  });
+  const projectsQ = useQuery({
+    queryKey: ["projects"],
+    queryFn: () => api.listProjects({ token }),
+  });
+  const techsQ = useQuery({
+    queryKey: ["technicians"],
+    queryFn: () => api.listTechnicians({ token }),
+  });
+  const [projectModal, setProjectModal] = useState<ProjectRow | "new" | null>(null);
+  const [assignFor, setAssignFor] = useState<ProjectRow | null>(null);
+  const [mediaFor, setMediaFor] = useState<ProjectRow | null>(null);
+  const [confirmDel, setConfirmDel] = useState<ProjectRow | null>(null);
+  const [decision, setDecision] = useState<{
+    project: ProjectRow;
+    decision: "accepted" | "rejected";
+  } | null>(null);
+
+  const invalidate = () => void qc.invalidateQueries();
+  const delProject = useMutation({
+    mutationFn: async (id: number) => await api.deleteProject({ token, id }),
+    onSuccess: () => {
+      invalidate();
+      setConfirmDel(null);
+    },
+  });
+
+  return (
+    <div className="space-y-6">
+      <p className="text-sm text-[var(--dim)]">
+        إدارة العملاء (إضافة وتعديل وحذف) من شاشة «العملاء» في القائمة الجانبية.
+      </p>
+      {/* projects */}
+      <section>
+        <div className="mb-3 flex items-center justify-between">
+          <h2 className="text-lg font-bold">المشاريع</h2>
+          <Btn
+            variant="gold"
+            onClick={() => setProjectModal("new")}
+            disabled={!clientsQ.data?.clients.length}
+          >
+            <Plus size={16} /> مشروع جديد
+          </Btn>
+        </div>
+        {projectsQ.isLoading && <LoadingBox />}
+        {projectsQ.isError && <ErrorBox message={errMsg(projectsQ.error)} />}
+        {projectsQ.data && projectsQ.data.projects.length === 0 && (
+          <EmptyState text="لا توجد مشاريع بعد" />
+        )}
+        <div className="space-y-3">
+          {projectsQ.data?.projects.map((p) => {
+            const st = PROJECT_STATUS[p.status] ?? PROJECT_STATUS.new;
+            return (
+              <article
+                key={p.id}
+                className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono font-bold text-[var(--navy)] dark:text-[var(--gold)]">
+                        {p.serial}
+                      </span>
+                      <span className="font-bold">{p.type}</span>
+                      {st && <Badge tone={st.tone}>{st.label}</Badge>}
+                    </div>
+                    <div className="mt-1 text-sm text-[var(--dim)]">
+                      العميل: {p.clientName}
+                      {p.clientPhone && (
+                        <>
+                          {" — "}
+                          <span dir="ltr">{p.clientPhone}</span>
+                        </>
+                      )}
+                    </div>
+                    {p.address && (
+                      <div className="text-sm text-[var(--dim)]">
+                        <MapPin size={13} className="inline" /> {p.address}
+                      </div>
+                    )}
+                    {p.description && <p className="mt-1 text-sm">{p.description}</p>}
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    <Btn variant="soft" onClick={() => setAssignFor(p)}>
+                      <UserPlus size={15} /> إسناد فنيين
+                    </Btn>
+                    <Btn variant="soft" onClick={() => setMediaFor(p)}>
+                      <Camera size={15} /> وسائط الموقع
+                    </Btn>
+                    <Btn variant="soft" onClick={() => setProjectModal(p)}>
+                      تعديل
+                    </Btn>
+                    <Btn
+                      variant="soft"
+                      onClick={() => setConfirmDel(p)}
+                      ariaLabel="حذف المشروع"
+                    >
+                      <Trash2 size={15} />
+                    </Btn>
+                  </div>
+                </div>
+
+                {p.assignments.length > 0 && (
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    {p.assignments.map((a) => (
+                      <span
+                        key={a.id}
+                        className="inline-flex items-center gap-1.5 rounded-full bg-[var(--surface-alt)] px-3 py-1 text-xs"
+                      >
+                        {a.technicianName}
+                        {a.acceptedAt ? (
+                          <span className="font-semibold text-emerald-700 dark:text-emerald-300">
+                            معتمدة من الفني ✓ {fmtDateTime(a.acceptedAt)}
+                          </span>
+                        ) : (
+                          <span className="text-[var(--dim)]">بانتظار اعتماد الفني</span>
+                        )}
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {p.status === "inspection_sent" && (
+                  <div className="mt-3 rounded-lg border border-amber-300 bg-amber-50 p-3 dark:bg-amber-950">
+                    <div className="mb-1 font-bold">تقرير معاينة الموقع:</div>
+                    <p className="mb-3 whitespace-pre-wrap text-sm">{p.siteReport}</p>
+                    <div className="flex flex-wrap gap-2">
+                      <Btn variant="gold" onClick={() => setMediaFor(p)}>
+                        <Camera size={15} /> عرض الصور والفيديو
+                      </Btn>
+                      <Btn onClick={() => setDecision({ project: p, decision: "accepted" })}>
+                        <CheckCircle2 size={15} /> قبول المعاينة
+                      </Btn>
+                      <Btn
+                        variant="danger"
+                        onClick={() => setDecision({ project: p, decision: "rejected" })}
+                      >
+                        <XCircle size={15} /> رفض المعاينة
+                      </Btn>
+                    </div>
+                  </div>
+                )}
+                {p.status === "inspection_rejected" && p.inspectionReason && (
+                  <p className="mt-2 text-sm text-red-700 dark:text-red-300">
+                    سبب الرفض: {p.inspectionReason}
+                    {p.decidedByName && ` — ${p.decidedByName}`}
+                  </p>
+                )}
+                {p.status === "inspection_accepted" && (
+                  <p className="mt-2 text-sm text-emerald-700 dark:text-emerald-300">
+                    قُبلت المعاينة{p.decidedByName && ` بواسطة ${p.decidedByName}`} — يمكن
+                    الآن إنشاء عرض السعر من شاشة عروض الأسعار.
+                  </p>
+                )}
+              </article>
+            );
+          })}
+        </div>
+      </section>
+
+      {projectModal && (
+        <ProjectForm
+          row={projectModal === "new" ? null : projectModal}
+          clients={clientsQ.data?.clients ?? []}
+          onClose={() => setProjectModal(null)}
+        />
+      )}
+      {assignFor && (
+        <AssignModal
+          project={assignFor}
+          technicians={techsQ.data?.technicians ?? []}
+          onClose={() => setAssignFor(null)}
+        />
+      )}
+      {mediaFor && (
+        <Modal title={`وسائط موقع المشروع ${mediaFor.serial}`} onClose={() => setMediaFor(null)} wide>
+          <ProjectMedia projectId={mediaFor.id} canUpload={false} />
+        </Modal>
+      )}
+      {decision && (
+        <DecisionModal
+          project={decision.project}
+          decision={decision.decision}
+          onClose={() => setDecision(null)}
+        />
+      )}
+      {confirmDel && (
+        <Confirm
+          text={`حذف المشروع «${confirmDel.serial}» نهائيًا؟ لا يمكن حذف مشروع تم العمل عليه.`}
+          confirmLabel="حذف نهائي"
+          onCancel={() => setConfirmDel(null)}
+          onConfirm={() => delProject.mutate(confirmDel.id)}
+          busy={delProject.isPending}
+        />
+      )}
+    </div>
+  );
+}
+
+function ClientForm({ row, onClose }: { row: ClientRow | null; onClose: () => void }) {
+  const { token } = useSession();
+  const qc = useQueryClient();
+  const [name, setName] = useState(row?.name ?? "");
+  const [phone, setPhone] = useState(row?.phone ?? "");
+  const [taxNumber, setTaxNumber] = useState(row?.taxNumber ?? "");
+  const [address, setAddress] = useState(row?.address ?? "");
+  const [openingBalance, setOpeningBalance] = useState(String(row?.openingBalance ?? 0));
+  const [error, setError] = useState("");
+  const save = useMutation({
+    mutationFn: async () => {
+      const payload = {
+        token,
+        name: name.trim(),
+        phone,
+        taxNumber,
+        address,
+        openingBalance: Number(openingBalance) || 0,
+      };
+      return row
+        ? await api.updateClient({ ...payload, id: row.id })
+        : await api.createClient(payload);
+    },
+    onSuccess: () => {
+      void qc.invalidateQueries();
+      onClose();
+    },
+    onError: (e) => setError(errMsg(e)),
+  });
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    if (!name.trim()) {
+      setError("اكتب اسم العميل");
+      return;
+    }
+    save.mutate();
+  };
+  return (
+    <Modal title={row ? "تعديل عميل" : "تسجيل عميل جديد"} onClose={onClose}>
+      <form onSubmit={submit} className="space-y-3">
+        <Field label="اسم العميل *">
+          <input {...FIELDS.createClient.name} className={inputCls} value={name} onChange={(e) => setName(e.target.value)} />
+        </Field>
+        <div className="grid grid-cols-2 gap-3">
+          <Field label="رقم الجوال">
+            <input {...FIELDS.createClient.phone} className={inputCls} value={phone} onChange={(e) => setPhone(e.target.value)} dir="ltr" />
+          </Field>
+          <Field label="الرقم الضريبي (اختياري)">
+            <input {...FIELDS.createClient.taxNumber} className={inputCls} value={taxNumber} onChange={(e) => setTaxNumber(e.target.value)} dir="ltr" />
+          </Field>
+        </div>
+        <Field label="العنوان">
+          <input {...FIELDS.createClient.address} className={inputCls} value={address} onChange={(e) => setAddress(e.target.value)} />
+        </Field>
+        <Field label="رصيد افتتاحي (مديونية سابقة)">
+          <input {...FIELDS.createClient.openingBalance} className={inputCls} type="number" value={openingBalance} onChange={(e) => setOpeningBalance(e.target.value)} dir="ltr" />
+        </Field>
+        {error && <ErrorBox message={error} />}
+        <div className="flex justify-end gap-2 pt-1">
+          <Btn variant="ghost" onClick={onClose}>إلغاء</Btn>
+          <Btn variant="gold" type="submit" disabled={save.isPending}>حفظ</Btn>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+const PROJECT_TYPES = ["سلامة", "تركيب كاميرات", "مضخات", "توريد أدوات سلامة", "صيانة", "أخرى"];
+
+function ProjectForm({
+  row,
+  clients,
+  onClose,
+}: {
+  row: ProjectRow | null;
+  clients: ClientRow[];
+  onClose: () => void;
+}) {
+  const { token } = useSession();
+  const qc = useQueryClient();
+  const [clientId, setClientId] = useState(row?.clientId ?? clients[0]?.id ?? 0);
+  const [type, setType] = useState(row?.type ?? "سلامة");
+  const [address, setAddress] = useState(row?.address ?? "");
+  const [description, setDescription] = useState(row?.description ?? "");
+  const [serial, setSerial] = useState(row?.serial ?? "");
+  const [error, setError] = useState("");
+  const save = useMutation({
+    mutationFn: async () => {
+      if (row) {
+        return await api.updateProject({
+          token,
+          id: row.id,
+          type: type.trim(),
+          address,
+          description,
+          serial: serial.trim(),
+        });
+      }
+      return await api.createProject({
+        token,
+        clientId,
+        type: type.trim(),
+        address,
+        description,
+        ...(serial.trim() ? { serial: serial.trim() } : {}),
+      });
+    },
+    onSuccess: () => {
+      void qc.invalidateQueries();
+      onClose();
+    },
+    onError: (e) => setError(errMsg(e)),
+  });
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    if (!type.trim()) {
+      setError("اكتب نوع العمل المطلوب");
+      return;
+    }
+    if (!row && !clientId) {
+      setError("اختر العميل");
+      return;
+    }
+    save.mutate();
+  };
+  return (
+    <Modal title={row ? `تعديل مشروع ${row.serial}` : "تقديم مشروع جديد"} onClose={onClose}>
+      <form onSubmit={submit} className="space-y-3">
+        {!row && (
+          <Field label="العميل *">
+            <select {...FIELDS.createProject.clientId} className={inputCls} value={clientId} onChange={(e) => setClientId(Number(e.target.value))} aria-label="العميل">
+              {clients.map((c) => (
+                <option key={c.id} value={c.id}>{c.name}</option>
+              ))}
+            </select>
+          </Field>
+        )}
+        <Field label="نوع العمل المطلوب *">
+          <input {...FIELDS.createProject.type} className={inputCls} value={type} onChange={(e) => setType(e.target.value)} list="project-types" />
+          <datalist id="project-types">
+            {PROJECT_TYPES.map((t) => (
+              <option key={t} value={t} />
+            ))}
+          </datalist>
+        </Field>
+        <Field label="عنوان الموقع">
+          <input {...FIELDS.createProject.address} className={inputCls} value={address} onChange={(e) => setAddress(e.target.value)} />
+        </Field>
+        <Field label="وصف العمل المطلوب">
+          <textarea {...FIELDS.createProject.description} className={inputCls} value={description} onChange={(e) => setDescription(e.target.value)} rows={3} />
+        </Field>
+        <Field label={row ? "رقم المشروع (فريد — لا يتكرر)" : "رقم المشروع (اختياري — تلقائي إن تُرك فارغًا)"}>
+          <input {...FIELDS.createProject.serial} className={inputCls} value={serial} onChange={(e) => setSerial(e.target.value)} dir="ltr" placeholder="P-0001" />
+        </Field>
+        {error && <ErrorBox message={error} />}
+        <div className="flex justify-end gap-2 pt-1">
+          <Btn variant="ghost" onClick={onClose}>إلغاء</Btn>
+          <Btn variant="gold" type="submit" disabled={save.isPending}>حفظ</Btn>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+function AssignModal({
+  project,
+  technicians,
+  onClose,
+}: {
+  project: ProjectRow;
+  technicians: { id: number; fullName: string; phone: string; role: string }[];
+  onClose: () => void;
+}) {
+  const { token } = useSession();
+  const qc = useQueryClient();
+  const already = new Set(project.assignments.map((a) => a.technicianId));
+  const [selected, setSelected] = useState<number[]>([]);
+  const [error, setError] = useState("");
+  const assign = useMutation({
+    mutationFn: async () =>
+      await api.assignTechnicians({ token, projectId: project.id, technicianIds: selected }),
+    onSuccess: () => {
+      void qc.invalidateQueries();
+      onClose();
+    },
+    onError: (e) => setError(errMsg(e)),
+  });
+  const remove = useMutation({
+    mutationFn: async (assignmentId: number) =>
+      await api.removeAssignment({ token, assignmentId }),
+    onSuccess: () => void qc.invalidateQueries(),
+  });
+  const shortNotice =
+    "لديك مهمة جديدة في نظام إدارة مشاريع بصمة المشاعر — سجّل دخولك باسم المستخدم الخاص بك لعرض تفاصيل المهمة واعتمادها.";
+  return (
+    <Modal title={`إسناد فنيين — ${project.serial}`} onClose={onClose}>
+      {project.assignments.length > 0 && (
+        <div className="mb-4 space-y-2">
+          <div className="text-sm font-bold">المسندون حاليًا:</div>
+          {project.assignments.map((a) => (
+            <div key={a.id} className="flex items-center justify-between gap-2 rounded-lg bg-[var(--surface-alt)] px-3 py-2 text-sm">
+              <span>
+                {a.technicianName}
+                {a.acceptedAt && (
+                  <span className="mr-2 font-semibold text-emerald-700 dark:text-emerald-300">
+                    معتمدة ✓ {fmtDateTime(a.acceptedAt)}
+                  </span>
+                )}
+              </span>
+              <span className="flex gap-1">
+                {a.technicianPhone && (
+                  <a
+                    className="rounded-lg bg-emerald-600 px-2 py-1 text-xs font-bold text-white"
+                    href={waLink(a.technicianPhone, shortNotice)}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    واتساب — إشعار مختصر
+                  </a>
+                )}
+                {!a.acceptedAt && (
+                  <button
+                    type="button"
+                    aria-label="إزالة الإسناد"
+                    className="rounded-lg px-2 py-1 text-[var(--danger)]"
+                    onClick={() => remove.mutate(a.id)}
+                  >
+                    <Trash2 size={15} />
+                  </button>
+                )}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+      <div className="space-y-2">
+        <div className="text-sm font-bold">اختر الفنيين للإسناد:</div>
+        {technicians.filter((t) => !already.has(t.id)).length === 0 && (
+          <p className="text-sm text-[var(--dim)]">
+            لا يوجد فنيون متاحون — أنشئ حسابات فنيين من شاشة المستخدمين أولًا.
+          </p>
+        )}
+        {technicians
+          .filter((t) => !already.has(t.id))
+          .map((t) => (
+            <label key={t.id} className="flex cursor-pointer items-center gap-2 rounded-lg border border-[var(--border)] px-3 py-2">
+              <input
+                type="checkbox"
+                className="h-5 w-5"
+                checked={selected.includes(t.id)}
+                onChange={(e) =>
+                  setSelected((prev) =>
+                    e.target.checked ? [...prev, t.id] : prev.filter((x) => x !== t.id),
+                  )
+                }
+              />
+              <span className="font-medium">{t.fullName}</span>
+              {t.phone && <span className="text-sm text-[var(--dim)]" dir="ltr">{t.phone}</span>}
+            </label>
+          ))}
+      </div>
+      {error && <div className="mt-3"><ErrorBox message={error} /></div>}
+      <div className="mt-4 flex justify-end gap-2">
+        <Btn variant="ghost" onClick={onClose}>إغلاق</Btn>
+        <Btn
+          variant="gold"
+          disabled={selected.length === 0 || assign.isPending}
+          onClick={() => assign.mutate()}
+        >
+          <Send size={15} /> إسناد وإشعار الفنيين
+        </Btn>
+      </div>
+      <p className="mt-3 text-xs leading-5 text-[var(--dim)]">
+        يصل الفني إشعار داخل النظام فيه العنوان واسم العميل ورقم جواله والعمل
+        المطلوب. رسالة الواتساب مختصرة فقط ولا تحمل أي تفاصيل عن المهمة.
+      </p>
+    </Modal>
+  );
+}
+
+function DecisionModal({
+  project,
+  decision,
+  onClose,
+}: {
+  project: ProjectRow;
+  decision: "accepted" | "rejected";
+  onClose: () => void;
+}) {
+  const { token } = useSession();
+  const qc = useQueryClient();
+  const [reason, setReason] = useState("");
+  const [error, setError] = useState("");
+  const save = useMutation({
+    mutationFn: async () =>
+      await api.decideInspection({ token, projectId: project.id, decision, reason }),
+    onSuccess: () => {
+      void qc.invalidateQueries();
+      onClose();
+    },
+    onError: (e) => setError(errMsg(e)),
+  });
+  return (
+    <Modal
+      title={decision === "accepted" ? `قبول معاينة ${project.serial}` : `رفض معاينة ${project.serial}`}
+      onClose={onClose}
+    >
+      {decision === "accepted" ? (
+        <p className="mb-4 leading-7">
+          بقبول المعاينة يبدأ العمل مباشرة: ينتقل المشروع إلى شاشة عروض الأسعار
+          لإعداد عرض السعر بالمواد.
+        </p>
+      ) : (
+        <Field label="سبب الرفض (موثق) *">
+          <textarea {...FIELDS.decideInspection.reason} className={inputCls} rows={3} value={reason} onChange={(e) => setReason(e.target.value)} />
+        </Field>
+      )}
+      {error && <div className="mt-3"><ErrorBox message={error} /></div>}
+      <div className="mt-4 flex justify-end gap-2">
+        <Btn variant="ghost" onClick={onClose}>إلغاء</Btn>
+        <Btn
+          variant={decision === "accepted" ? "gold" : "danger"}
+          disabled={save.isPending || (decision === "rejected" && !reason.trim())}
+          onClick={() => save.mutate()}
+        >
+          {decision === "accepted" ? "قبول المعاينة" : "رفض المعاينة"}
+        </Btn>
+      </div>
+    </Modal>
+  );
+}
+
+// ================================================================ my tasks
+export function MyTasks() {
+  const { token, user } = useSession();
+  const qc = useQueryClient();
+  const q = useQuery({
+    queryKey: ["my-tasks"],
+    queryFn: () => api.listMyTasks({ token }),
+  });
+  const [mediaFor, setMediaFor] = useState<number | null>(null);
+  const [reportFor, setReportFor] = useState<number | null>(null);
+  const [report, setReport] = useState("");
+  const [error, setError] = useState("");
+  const accept = useMutation({
+    mutationFn: async (assignmentId: number) =>
+      await api.acceptTask({ token, assignmentId }),
+    onSuccess: () => void qc.invalidateQueries(),
+  });
+  const submit = useMutation({
+    mutationFn: async (projectId: number) =>
+      await api.submitSiteReport({ token, projectId, report: report.trim() }),
+    onSuccess: () => {
+      void qc.invalidateQueries();
+      setReportFor(null);
+      setReport("");
+    },
+    onError: (e) => setError(errMsg(e)),
+  });
+
+  // Keep the media modal mounted per project
+  useEffect(() => {
+    if (mediaFor === null) setReportFor(null);
+  }, [mediaFor]);
+
+  if (q.isLoading) return <LoadingBox />;
+  if (q.isError) return <ErrorBox message={errMsg(q.error)} />;
+  const tasks = q.data?.tasks ?? [];
+  // Group by project for technicians: each assignment is a card.
+  return (
+    <div className="space-y-3">
+      <h2 className="text-lg font-bold">مهامي</h2>
+      {tasks.length === 0 && <EmptyState text="لا توجد مهام مسندة إليك حاليًا" />}
+      {tasks.map((t) => {
+        const st = PROJECT_STATUS[t.status] ?? PROJECT_STATUS.new;
+        const mine = t.technicianId === user.id;
+        return (
+          <article
+            key={t.assignmentId}
+            className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-mono font-bold">{t.serial}</span>
+              <span className="font-bold">{t.type}</span>
+              {st && <Badge tone={st.tone}>{st.label}</Badge>}
+              {t.acceptedAt ? (
+                <Badge tone="bg-emerald-200 text-emerald-900">
+                  معتمدة من الفني ✓ {fmtDateTime(t.acceptedAt)}
+                </Badge>
+              ) : (
+                <Badge tone="bg-amber-200 text-amber-900">بانتظار اعتماد الفني</Badge>
+              )}
+            </div>
+            <div className="mt-2 space-y-1 text-sm">
+              <div>
+                العميل: <b>{t.clientName}</b>
+                {t.clientPhone && (
+                  <>
+                    {" — "}
+                    <a href={`tel:${t.clientPhone}`} className="text-[var(--navy)] underline dark:text-[var(--gold)]" dir="ltr">
+                      {t.clientPhone}
+                    </a>
+                  </>
+                )}
+              </div>
+              {(t.address || t.clientAddress) && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <span>
+                    <MapPin size={13} className="inline" /> {t.address || t.clientAddress}
+                  </span>
+                  <a
+                    className="text-xs font-bold text-[var(--navy)] underline dark:text-[var(--gold)]"
+                    href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(t.address || t.clientAddress)}`}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    فتح في الخرائط
+                  </a>
+                </div>
+              )}
+              {t.description && <div>العمل المطلوب: {t.description}</div>}
+              {!mine && <div className="text-[var(--dim)]">الفني: {t.technicianName}</div>}
+            </div>
+            <div className="mt-3 flex flex-wrap gap-2">
+              {mine && !t.acceptedAt && (
+                <Btn variant="gold" onClick={() => accept.mutate(t.assignmentId)} disabled={accept.isPending}>
+                  <CheckCircle2 size={15} /> اعتماد المهمة
+                </Btn>
+              )}
+              {t.clientPhone && (
+                <a href={`tel:${t.clientPhone}`}>
+                  <Btn variant="soft">
+                    <Phone size={15} /> اتصال بالعميل
+                  </Btn>
+                </a>
+              )}
+              <Btn variant="soft" onClick={() => setMediaFor(t.projectId)}>
+                <Camera size={15} /> صور وفيديو الموقع ({t.mediaCount})
+              </Btn>
+              {mine && t.acceptedAt && t.status !== "inspection_sent" && t.status !== "inspection_accepted" && (
+                <Btn
+                  variant="navy"
+                  onClick={() => {
+                    setMediaFor(t.projectId);
+                    setReportFor(t.projectId);
+                    setReport(t.siteReport);
+                    setError("");
+                  }}
+                >
+                  <Upload size={15} /> إرسال تقرير المعاينة
+                </Btn>
+              )}
+            </div>
+            {t.status === "inspection_sent" && (
+              <p className="mt-2 text-sm text-amber-700 dark:text-amber-300">
+                تقرير المعاينة مُرسل — بانتظار قرار مدير المشاريع.
+              </p>
+            )}
+            {t.status === "inspection_accepted" && (
+              <p className="mt-2 text-sm text-emerald-700 dark:text-emerald-300">
+                قُبلت المعاينة — جارٍ إعداد عرض السعر.
+              </p>
+            )}
+          </article>
+        );
+      })}
+
+      {mediaFor !== null && (
+        <Modal title="صور وفيديو الموقع" onClose={() => setMediaFor(null)} wide>
+          <ProjectMedia projectId={mediaFor} canUpload />
+          {reportFor === mediaFor && (
+            <div className="mt-4 border-t border-[var(--border)] pt-4">
+              <Field label="تقرير المعاينة (ما تمت مشاهدته في الموقع والمواد المطلوبة)">
+                <textarea
+                  {...FIELDS.submitSiteReport.report}
+                  className={inputCls}
+                  rows={4}
+                  value={report}
+                  onChange={(e) => setReport(e.target.value)}
+                  placeholder="مثال: تمت معاينة الموقع، يحتاج تركيب 8 كاميرات وكابلات…"
+                />
+              </Field>
+              {error && <div className="mt-2"><ErrorBox message={error} /></div>}
+              <div className="mt-3 flex justify-end gap-2">
+                <Btn variant="ghost" onClick={() => setReportFor(null)}>لاحقًا</Btn>
+                <Btn
+                  variant="gold"
+                  disabled={!report.trim() || submit.isPending}
+                  onClick={() => submit.mutate(mediaFor)}
+                >
+                  <Send size={15} /> إرسال التقرير لمدير المشاريع
+                </Btn>
+              </div>
+              <p className="mt-2 text-xs text-[var(--dim)]">
+                الإرسال يتطلب رفع صورة واحدة على الأقل من الموقع.
+              </p>
+            </div>
+          )}
+        </Modal>
+      )}
+    </div>
+  );
+}
