@@ -1,9 +1,13 @@
-// نظام 1 — أدوات مشتركة للـ API (مقتبسة من نمط الموقع الحالي مع تكييفها لنظام 1).
-// - نفس صيغة scrypt وكلمات JWT (HMAC) وCORS.
-// - companyId = "nzm1-default"، وجداول نظام 1 في Neon مسبوقة بـ nzm1_.
+// النظام المدمج — أدوات مشتركة للـ API (مقتبسة من نمط تحويل نظام 1).
+// - نفس صيغة scrypt (هنا scrypt:salt:hash كما في المساحة المدمجة) وكلمات
+//   JWT (HMAC، 7 أيام) وCORS.
+// - companyId = "mrg-default"، وجداول النظام المدمج في Neon مسبوقة بـ mrg_.
+// - الصلاحيات هنا لكل مستخدم مخزّنة JSON في mrg_users.permissions (18 شاشة)،
+//   لا تُشتق من الدور؛ لذلك لا يوجد ROLE_SCREENS — الموزّع يقرأ صلاحيات
+//   المستخدم من قاعدة البيانات ويمرّرها في التوكن.
 // - لا يطبع هذا الملف أي سر ولا يسجله.
 const crypto = require("node:crypto");
-const { hashPassword, verifyPassword } = require("./nzm1-crypto");
+const { hashPassword, verifyPassword } = require("./mrg-crypto");
 
 // @vercel/postgres تقرأ POSTGRES_URL؛ إن لم توجد (مثل بيئة الاختبار المحلية)
 // نستخدم DATABASE_URL لنفس قاعدة neondb. يُنفَّذ عند التحميل قبل أي استخدام.
@@ -11,24 +15,37 @@ if (!process.env.POSTGRES_URL && process.env.DATABASE_URL) {
   process.env.POSTGRES_URL = process.env.DATABASE_URL;
 }
 
-const COMPANY_ID = "nzm1-default";
+const COMPANY_ID = "mrg-default";
 
-// الشاشات لكل دور — نسخة من منطق المساحة (الأدوار السبعة).
-const ROLE_SCREENS = {
-  admin: ["dashboard", "projects", "quotations", "approval", "disbursement", "returns", "invoices", "contracts", "accounts", "users", "settings", "notifications", "reports"],
-  gm: ["dashboard", "projects", "quotations", "approval", "disbursement", "invoices", "contracts", "accounts", "notifications", "reports"],
-  projects_manager: ["dashboard", "projects", "quotations", "disbursement", "notifications", "reports"],
-  technician: ["dashboard", "projects", "notifications"],
-  accounts: ["dashboard", "projects", "quotations", "invoices", "accounts", "notifications", "reports"],
-  storekeeper: ["dashboard", "projects", "disbursement", "returns", "notifications"],
-  secretariat: ["dashboard", "projects", "contracts", "notifications"],
-};
-const FULL_PERMS = Object.keys(ROLE_SCREENS).reduce((acc, r) => acc.concat(ROLE_SCREENS[r]), []);
-const ALL_SCREENS = [...new Set(FULL_PERMS)];
+// الشاشات الـ18 في النظام المدمج (العملاء صلاحية مستقلة — 18/18).
+const ALL_PERMISSIONS = [
+  "dashboard",
+  "projects",
+  "clients",
+  "my_tasks",
+  "quotations",
+  "approval",
+  "disbursement",
+  "returns",
+  "contracts",
+  "finance_approval",
+  "accounts",
+  "reports",
+  "items",
+  "audit",
+  "users",
+  "hr",
+  "notifications",
+  "settings",
+];
 
-function permissionsFor(role) {
-  if (role === "admin") return [...ALL_SCREENS];
-  return ROLE_SCREENS[role] || [];
+function parsePermissions(stored) {
+  try {
+    const parsed = JSON.parse(stored || "[]");
+    return Array.isArray(parsed) ? parsed.filter((p) => typeof p === "string") : [];
+  } catch {
+    return [];
+  }
 }
 
 function getJwtSecret() {
@@ -136,9 +153,8 @@ function getDb() {
 
 module.exports = {
   COMPANY_ID,
-  ROLE_SCREENS,
-  ALL_SCREENS,
-  permissionsFor,
+  ALL_PERMISSIONS,
+  parsePermissions,
   hashPassword,
   verifyPassword,
   createToken,

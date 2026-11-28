@@ -1,0 +1,3921 @@
+var __create = Object.create;
+var __getProtoOf = Object.getPrototypeOf;
+var __defProp = Object.defineProperty;
+var __getOwnPropNames = Object.getOwnPropertyNames;
+var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+var __hasOwnProp = Object.prototype.hasOwnProperty;
+function __accessProp(key) {
+  return this[key];
+}
+var __toESMCache_node;
+var __toESMCache_esm;
+var __toESM = (mod, isNodeMode, target) => {
+  var canCache = mod != null && typeof mod === "object";
+  if (canCache) {
+    var cache = isNodeMode ? __toESMCache_node ??= new WeakMap : __toESMCache_esm ??= new WeakMap;
+    var cached = cache.get(mod);
+    if (cached)
+      return cached;
+  }
+  target = mod != null ? __create(__getProtoOf(mod)) : {};
+  const to = isNodeMode || !mod || !mod.__esModule || !__hasOwnProp.call(mod, "default") ? __defProp(target, "default", { value: mod, enumerable: true }) : target;
+  if (mod && typeof mod === "object" || typeof mod === "function") {
+    for (let key of __getOwnPropNames(mod))
+      if (!__hasOwnProp.call(to, key))
+        __defProp(to, key, {
+          get: __accessProp.bind(mod, key),
+          enumerable: true
+        });
+  }
+  if (canCache)
+    cache.set(mod, to);
+  return to;
+};
+var __toCommonJS = (from) => {
+  var entry = (__moduleCache ??= new WeakMap).get(from), desc;
+  if (entry)
+    return entry;
+  entry = __defProp({}, "__esModule", { value: true });
+  if (from && typeof from === "object" || typeof from === "function") {
+    for (var key of __getOwnPropNames(from))
+      if (!__hasOwnProp.call(entry, key))
+        __defProp(entry, key, {
+          get: __accessProp.bind(from, key),
+          enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable
+        });
+  }
+  __moduleCache.set(from, entry);
+  return entry;
+};
+var __moduleCache;
+var __commonJS = (cb, mod) => () => (mod || cb((mod = { exports: {} }).exports, mod), mod.exports);
+var __returnValue = (v) => v;
+function __exportSetter(name, newValue) {
+  this[name] = __returnValue.bind(null, newValue);
+}
+var __export = (target, all) => {
+  for (var name in all)
+    __defProp(target, name, {
+      get: all[name],
+      enumerable: true,
+      configurable: true,
+      set: __exportSetter.bind(all, name)
+    });
+};
+
+// api/mrg-crypto.js
+var require_mrg_crypto = __commonJS(function(exports2, module2) {
+  var crypto = require("node:crypto");
+  function hashPassword(password) {
+    const salt = crypto.randomBytes(16).toString("hex");
+    const hash = crypto.scryptSync(password, salt, 64).toString("hex");
+    return `scrypt:${salt}:${hash}`;
+  }
+  function verifyPassword(stored, candidate) {
+    try {
+      if (typeof stored !== "string")
+        return false;
+      const parts = stored.split(":");
+      if (parts.length !== 3 || parts[0] !== "scrypt")
+        return false;
+      const salt = parts[1];
+      const expected = Buffer.from(parts[2], "hex");
+      if (expected.length === 0)
+        return false;
+      const candidateHash = crypto.scryptSync(candidate, salt, expected.length);
+      return crypto.timingSafeEqual(expected, candidateHash);
+    } catch {
+      return false;
+    }
+  }
+  module2.exports = { hashPassword, verifyPassword };
+});
+
+// server/src/actions.ts
+var exports_actions = {};
+__export(exports_actions, {
+  ALL_PERMISSIONS: () => ALL_PERMISSIONS,
+  Actions: () => Actions,
+  DEFAULT_ACCOUNTS: () => DEFAULT_ACCOUNTS,
+  ROLE_DEFAULT_PERMISSIONS: () => ROLE_DEFAULT_PERMISSIONS
+});
+module.exports = __toCommonJS(exports_actions);
+var import_node_crypto = require("node:crypto");
+var import_zod = require("zod");
+var import_drizzle_orm = require("drizzle-orm");
+
+// server/src/schema.ts
+var import_pg_core = require("drizzle-orm/pg-core");
+var ts = (name) => import_pg_core.timestamp(name).defaultNow().notNull();
+var users = import_pg_core.pgTable("mrg_users", {
+  id: import_pg_core.serial("id").primaryKey(),
+  username: import_pg_core.text("username").notNull().unique(),
+  passwordHash: import_pg_core.text("password_hash").notNull(),
+  fullName: import_pg_core.text("full_name").notNull(),
+  role: import_pg_core.text("role").notNull(),
+  phone: import_pg_core.text("phone").notNull().default(""),
+  permissions: import_pg_core.text("permissions").notNull().default("[]"),
+  active: import_pg_core.boolean("active").notNull().default(true),
+  rev: import_pg_core.integer("rev").notNull().default(1),
+  createdAt: ts("created_at")
+});
+var clients = import_pg_core.pgTable("mrg_clients", {
+  id: import_pg_core.serial("id").primaryKey(),
+  name: import_pg_core.text("name").notNull(),
+  phone: import_pg_core.text("phone").notNull().default(""),
+  taxNumber: import_pg_core.text("tax_number").notNull().default(""),
+  address: import_pg_core.text("address").notNull().default(""),
+  openingBalance: import_pg_core.doublePrecision("opening_balance").notNull().default(0),
+  createdAt: ts("created_at")
+});
+var projects = import_pg_core.pgTable("mrg_projects", {
+  id: import_pg_core.serial("id").primaryKey(),
+  serial: import_pg_core.text("serial").notNull().unique(),
+  clientId: import_pg_core.integer("client_id").notNull(),
+  type: import_pg_core.text("type").notNull().default(""),
+  address: import_pg_core.text("address").notNull().default(""),
+  description: import_pg_core.text("description").notNull().default(""),
+  status: import_pg_core.text("status").notNull().default("new"),
+  siteReport: import_pg_core.text("site_report").notNull().default(""),
+  inspectionReason: import_pg_core.text("inspection_reason").notNull().default(""),
+  decidedByName: import_pg_core.text("decided_by_name").notNull().default(""),
+  decidedAt: import_pg_core.timestamp("decided_at"),
+  createdBy: import_pg_core.integer("created_by").notNull().default(0),
+  createdAt: ts("created_at")
+});
+var assignments = import_pg_core.pgTable("mrg_assignments", {
+  id: import_pg_core.serial("id").primaryKey(),
+  projectId: import_pg_core.integer("project_id").notNull(),
+  technicianId: import_pg_core.integer("technician_id").notNull(),
+  acceptedAt: import_pg_core.timestamp("accepted_at"),
+  acceptedName: import_pg_core.text("accepted_name").notNull().default(""),
+  createdAt: ts("created_at")
+});
+var siteMedia = import_pg_core.pgTable("mrg_site_media", {
+  id: import_pg_core.serial("id").primaryKey(),
+  projectId: import_pg_core.integer("project_id").notNull(),
+  blobKey: import_pg_core.text("blob_key").notNull(),
+  kind: import_pg_core.text("kind").notNull(),
+  fileName: import_pg_core.text("file_name").notNull().default(""),
+  mimeType: import_pg_core.text("mime_type").notNull().default(""),
+  uploadedBy: import_pg_core.integer("uploaded_by").notNull().default(0),
+  uploadedByName: import_pg_core.text("uploaded_by_name").notNull().default(""),
+  createdAt: ts("created_at")
+});
+var items = import_pg_core.pgTable("mrg_items", {
+  id: import_pg_core.serial("id").primaryKey(),
+  code: import_pg_core.text("code").notNull().unique(),
+  name: import_pg_core.text("name").notNull(),
+  unit: import_pg_core.text("unit").notNull().default("حبة"),
+  salePrice: import_pg_core.doublePrecision("sale_price").notNull().default(0),
+  costPrice: import_pg_core.doublePrecision("cost_price").notNull().default(0),
+  stock: import_pg_core.doublePrecision("stock").notNull().default(0),
+  createdAt: ts("created_at")
+});
+var quotations = import_pg_core.pgTable("mrg_quotations", {
+  id: import_pg_core.serial("id").primaryKey(),
+  serial: import_pg_core.text("serial").notNull().unique(),
+  revision: import_pg_core.text("revision").notNull().default("R1"),
+  supersededBy: import_pg_core.integer("superseded_by"),
+  projectId: import_pg_core.integer("project_id").notNull(),
+  status: import_pg_core.text("status").notNull().default("draft"),
+  taxRate: import_pg_core.doublePrecision("tax_rate").notNull().default(15),
+  subtotal: import_pg_core.doublePrecision("subtotal").notNull().default(0),
+  maintenanceIncluded: import_pg_core.boolean("maintenance_included").notNull().default(false),
+  maintenanceType: import_pg_core.text("maintenance_type").notNull().default(""),
+  maintenanceAmount: import_pg_core.doublePrecision("maintenance_amount").notNull().default(0),
+  maintenanceMonths: import_pg_core.integer("maintenance_months").notNull().default(0),
+  taxAmount: import_pg_core.doublePrecision("tax_amount").notNull().default(0),
+  total: import_pg_core.doublePrecision("total").notNull().default(0),
+  clientNote: import_pg_core.text("client_note").notNull().default(""),
+  gmReason: import_pg_core.text("gm_reason").notNull().default(""),
+  createdBy: import_pg_core.integer("created_by").notNull().default(0),
+  createdAt: ts("created_at"),
+  updatedAt: ts("updated_at")
+});
+var quotationItems = import_pg_core.pgTable("mrg_quotation_items", {
+  id: import_pg_core.serial("id").primaryKey(),
+  quotationId: import_pg_core.integer("quotation_id").notNull(),
+  itemId: import_pg_core.integer("item_id"),
+  name: import_pg_core.text("name").notNull(),
+  unit: import_pg_core.text("unit").notNull().default(""),
+  qty: import_pg_core.doublePrecision("qty").notNull().default(0),
+  unitPrice: import_pg_core.doublePrecision("unit_price").notNull().default(0)
+});
+var disbursements = import_pg_core.pgTable("mrg_disbursements", {
+  id: import_pg_core.serial("id").primaryKey(),
+  quotationId: import_pg_core.integer("quotation_id").notNull(),
+  quotationItemId: import_pg_core.integer("quotation_item_id").notNull(),
+  qty: import_pg_core.doublePrecision("qty").notNull(),
+  createdBy: import_pg_core.integer("created_by").notNull().default(0),
+  createdByName: import_pg_core.text("created_by_name").notNull().default(""),
+  createdAt: ts("created_at")
+});
+var materialReturns = import_pg_core.pgTable("mrg_material_returns", {
+  id: import_pg_core.serial("id").primaryKey(),
+  quotationId: import_pg_core.integer("quotation_id").notNull(),
+  quotationItemId: import_pg_core.integer("quotation_item_id").notNull(),
+  qty: import_pg_core.doublePrecision("qty").notNull(),
+  note: import_pg_core.text("note").notNull().default(""),
+  createdBy: import_pg_core.integer("created_by").notNull().default(0),
+  createdByName: import_pg_core.text("created_by_name").notNull().default(""),
+  createdAt: ts("created_at")
+});
+var contracts = import_pg_core.pgTable("mrg_contracts", {
+  id: import_pg_core.serial("id").primaryKey(),
+  serial: import_pg_core.text("serial").notNull().unique(),
+  quotationId: import_pg_core.integer("quotation_id"),
+  projectId: import_pg_core.integer("project_id"),
+  type: import_pg_core.text("type").notNull().default("عقد صيانة"),
+  title: import_pg_core.text("title").notNull().default(""),
+  status: import_pg_core.text("status").notNull().default("prepared"),
+  autoCreated: import_pg_core.boolean("auto_created").notNull().default(false),
+  createdAt: ts("created_at")
+});
+var payments = import_pg_core.pgTable("mrg_payments", {
+  id: import_pg_core.serial("id").primaryKey(),
+  clientId: import_pg_core.integer("client_id").notNull(),
+  quotationId: import_pg_core.integer("quotation_id"),
+  invoiceId: import_pg_core.integer("invoice_id"),
+  amount: import_pg_core.doublePrecision("amount").notNull(),
+  kind: import_pg_core.text("kind").notNull().default("settlement"),
+  note: import_pg_core.text("note").notNull().default(""),
+  createdBy: import_pg_core.integer("created_by").notNull().default(0),
+  createdByName: import_pg_core.text("created_by_name").notNull().default(""),
+  createdAt: ts("created_at")
+});
+var financeEntries = import_pg_core.pgTable("mrg_finance_entries", {
+  id: import_pg_core.serial("id").primaryKey(),
+  kind: import_pg_core.text("kind").notNull(),
+  account: import_pg_core.text("account").notNull().default("bank"),
+  amount: import_pg_core.doublePrecision("amount").notNull(),
+  description: import_pg_core.text("description").notNull().default(""),
+  entryDate: import_pg_core.text("entry_date").notNull(),
+  createdBy: import_pg_core.integer("created_by").notNull().default(0),
+  createdAt: ts("created_at")
+});
+var employees = import_pg_core.pgTable("mrg_employees", {
+  id: import_pg_core.serial("id").primaryKey(),
+  name: import_pg_core.text("name").notNull(),
+  job: import_pg_core.text("job").notNull().default(""),
+  phone: import_pg_core.text("phone").notNull().default(""),
+  createdAt: ts("created_at")
+});
+var leaves = import_pg_core.pgTable("mrg_leaves", {
+  id: import_pg_core.serial("id").primaryKey(),
+  employeeId: import_pg_core.integer("employee_id").notNull(),
+  fromDate: import_pg_core.text("from_date").notNull(),
+  toDate: import_pg_core.text("to_date").notNull(),
+  type: import_pg_core.text("type").notNull().default("سنوية"),
+  note: import_pg_core.text("note").notNull().default(""),
+  createdAt: ts("created_at")
+});
+var notifications = import_pg_core.pgTable("mrg_notifications", {
+  id: import_pg_core.serial("id").primaryKey(),
+  userId: import_pg_core.integer("user_id").notNull(),
+  title: import_pg_core.text("title").notNull(),
+  body: import_pg_core.text("body").notNull().default(""),
+  read: import_pg_core.boolean("read").notNull().default(false),
+  createdAt: ts("created_at")
+});
+var auditLog = import_pg_core.pgTable("mrg_audit_log", {
+  id: import_pg_core.serial("id").primaryKey(),
+  userId: import_pg_core.integer("user_id"),
+  username: import_pg_core.text("username").notNull().default(""),
+  action: import_pg_core.text("action").notNull(),
+  details: import_pg_core.text("details").notNull().default(""),
+  createdAt: ts("created_at")
+});
+var settings = import_pg_core.pgTable("mrg_settings", {
+  id: import_pg_core.integer("id").primaryKey(),
+  companyName: import_pg_core.text("company_name").notNull().default("شركة بصمة المشاعر المتطورة"),
+  ownerName: import_pg_core.text("owner_name").notNull().default(""),
+  ownerPhone: import_pg_core.text("owner_phone").notNull().default(""),
+  taxNumber: import_pg_core.text("tax_number").notNull().default(""),
+  crNumber: import_pg_core.text("cr_number").notNull().default("4031264916"),
+  city: import_pg_core.text("city").notNull().default(""),
+  district: import_pg_core.text("district").notNull().default(""),
+  street: import_pg_core.text("street").notNull().default(""),
+  building: import_pg_core.text("building").notNull().default(""),
+  postalCode: import_pg_core.text("postal_code").notNull().default(""),
+  subNumber: import_pg_core.text("sub_number").notNull().default(""),
+  currency: import_pg_core.text("currency").notNull().default("ر.س"),
+  taxRate: import_pg_core.doublePrecision("tax_rate").notNull().default(15),
+  setupCodeHash: import_pg_core.text("setup_code_hash").notNull().default(""),
+  openingBank: import_pg_core.doublePrecision("opening_bank").notNull().default(0),
+  openingCash: import_pg_core.doublePrecision("opening_cash").notNull().default(0)
+});
+var counters = import_pg_core.pgTable("mrg_counters", {
+  name: import_pg_core.text("name").primaryKey(),
+  value: import_pg_core.integer("value").notNull().default(0)
+});
+var accounts = import_pg_core.pgTable("mrg_accounts", {
+  id: import_pg_core.serial("id").primaryKey(),
+  code: import_pg_core.text("code").notNull().unique(),
+  name: import_pg_core.text("name").notNull(),
+  type: import_pg_core.text("type").notNull().default("asset"),
+  createdAt: ts("created_at")
+});
+var journalEntries = import_pg_core.pgTable("mrg_journal_entries", {
+  id: import_pg_core.serial("id").primaryKey(),
+  entryDate: import_pg_core.text("entry_date").notNull(),
+  description: import_pg_core.text("description").notNull().default(""),
+  accountCode: import_pg_core.text("account_code").notNull(),
+  accountName: import_pg_core.text("account_name").notNull().default(""),
+  debit: import_pg_core.doublePrecision("debit").notNull().default(0),
+  credit: import_pg_core.doublePrecision("credit").notNull().default(0),
+  refType: import_pg_core.text("ref_type").notNull().default(""),
+  refId: import_pg_core.integer("ref_id"),
+  createdBy: import_pg_core.integer("created_by").notNull().default(0),
+  createdAt: ts("created_at")
+});
+var invoices = import_pg_core.pgTable("mrg_invoices", {
+  id: import_pg_core.serial("id").primaryKey(),
+  serial: import_pg_core.text("serial").notNull().unique(),
+  quotationId: import_pg_core.integer("quotation_id").notNull().unique(),
+  projectId: import_pg_core.integer("project_id").notNull(),
+  clientId: import_pg_core.integer("client_id").notNull(),
+  subtotal: import_pg_core.doublePrecision("subtotal").notNull().default(0),
+  maintenanceAmount: import_pg_core.doublePrecision("maintenance_amount").notNull().default(0),
+  taxRate: import_pg_core.doublePrecision("tax_rate").notNull().default(15),
+  taxAmount: import_pg_core.doublePrecision("tax_amount").notNull().default(0),
+  total: import_pg_core.doublePrecision("total").notNull().default(0),
+  createdBy: import_pg_core.integer("created_by").notNull().default(0),
+  createdAt: ts("created_at")
+});
+
+// server/src/define-action.ts
+function defineAction(spec) {
+  return spec;
+}
+
+// server/src/actions.ts
+var import_mrg_crypto = __toESM(require_mrg_crypto());
+var ALL_PERMISSIONS = [
+  "dashboard",
+  "projects",
+  "clients",
+  "my_tasks",
+  "quotations",
+  "approval",
+  "disbursement",
+  "returns",
+  "contracts",
+  "finance_approval",
+  "accounts",
+  "reports",
+  "items",
+  "audit",
+  "users",
+  "hr",
+  "notifications",
+  "settings"
+];
+var permEnum = import_zod.z.enum(ALL_PERMISSIONS);
+var roleEnum = import_zod.z.enum([
+  "admin",
+  "gm",
+  "projects_manager",
+  "accounts",
+  "storekeeper",
+  "technician",
+  "hr",
+  "secretariat"
+]);
+var ROLE_DEFAULT_PERMISSIONS = {
+  admin: [...ALL_PERMISSIONS],
+  gm: [
+    "dashboard",
+    "projects",
+    "clients",
+    "quotations",
+    "approval",
+    "finance_approval",
+    "accounts",
+    "reports",
+    "notifications",
+    "items"
+  ],
+  projects_manager: [
+    "dashboard",
+    "projects",
+    "clients",
+    "my_tasks",
+    "quotations",
+    "notifications",
+    "items"
+  ],
+  accounts: [
+    "dashboard",
+    "clients",
+    "disbursement",
+    "returns",
+    "finance_approval",
+    "accounts",
+    "reports",
+    "notifications",
+    "items",
+    "users"
+  ],
+  storekeeper: ["disbursement", "returns", "notifications", "items"],
+  technician: ["my_tasks", "notifications"],
+  hr: ["hr", "notifications"],
+  secretariat: ["contracts", "notifications"]
+};
+function hashSecret(secret) {
+  return import_mrg_crypto.hashPassword(secret);
+}
+function verifySecret(secret, stored) {
+  return import_mrg_crypto.verifyPassword(stored, secret);
+}
+var PRIV_HASH = [];
+var PRIV_VERIFY = [];
+var PRIV_HASH_VERIFY = [];
+var PRIV_LOGIN = [];
+function permsOf(user) {
+  try {
+    const parsed = JSON.parse(user.permissions);
+    return Array.isArray(parsed) ? parsed.filter((p) => typeof p === "string") : [];
+  } catch {
+    return [];
+  }
+}
+function userOut(user) {
+  return {
+    id: user.id,
+    username: user.username,
+    fullName: user.fullName,
+    role: user.role,
+    phone: user.phone,
+    permissions: permsOf(user),
+    active: user.active,
+    rev: user.rev,
+    createdAt: user.createdAt.toISOString()
+  };
+}
+var userOutSchema = import_zod.z.object({
+  id: import_zod.z.number(),
+  username: import_zod.z.string(),
+  fullName: import_zod.z.string(),
+  role: roleEnum,
+  phone: import_zod.z.string(),
+  permissions: import_zod.z.array(import_zod.z.string()),
+  active: import_zod.z.boolean(),
+  rev: import_zod.z.number(),
+  createdAt: import_zod.z.string()
+});
+var okSchema = import_zod.z.object({ ok: import_zod.z.literal(true) });
+async function audit(db, userId, username, action, details = "") {
+  await db.insert(auditLog).values({ userId, username, action, details });
+}
+async function ensureSeed(ctx, db) {
+  const existingSettings = await db.select().from(settings).where(import_drizzle_orm.eq(settings.id, 1));
+  if (!existingSettings[0]) {
+    await db.insert(settings).values({
+      id: 1,
+      setupCodeHash: await hashSecret("1805")
+    });
+  }
+  const admins = await db.select().from(users).where(import_drizzle_orm.eq(users.username, "1"));
+  if (!admins[0]) {
+    await db.insert(users).values({
+      username: "1",
+      passwordHash: await hashSecret("1"),
+      fullName: "مدير النظام",
+      role: "admin",
+      phone: "",
+      permissions: JSON.stringify([...ALL_PERMISSIONS]),
+      active: true,
+      rev: 1
+    });
+  }
+  await ensureAccounts(db);
+}
+async function enforceAdminIntegrity(db) {
+  const rows = await db.select().from(users).where(import_drizzle_orm.eq(users.username, "1"));
+  const admin = rows[0];
+  if (!admin)
+    return;
+  const perms = permsOf(admin);
+  const broken = admin.role !== "admin" || !admin.active || admin.fullName !== "مدير النظام" || perms.length !== ALL_PERMISSIONS.length || !ALL_PERMISSIONS.every((p) => perms.includes(p));
+  if (broken) {
+    await db.update(users).set({
+      role: "admin",
+      active: true,
+      fullName: "مدير النظام",
+      permissions: JSON.stringify([...ALL_PERMISSIONS]),
+      rev: admin.rev + 1
+    }).where(import_drizzle_orm.eq(users.id, admin.id));
+  }
+}
+async function getAuth(ctx, _token) {
+  const db = ctx.db;
+  const id = ctx.user?.id;
+  if (!id)
+    throw new Error("انتهت الجلسة — سجّل الدخول من جديد");
+  const users2 = await db.select().from(users).where(import_drizzle_orm.eq(users.id, id));
+  const user = users2[0];
+  if (!user || !user.active) {
+    throw new Error("انتهت الجلسة — سجّل الدخول من جديد");
+  }
+  return user;
+}
+function requirePerm(user, screen) {
+  if (user.role === "admin")
+    return;
+  if (!permsOf(user).includes(screen)) {
+    throw new Error("ليست لديك صلاحية الوصول إلى هذه الشاشة");
+  }
+}
+function requireAnyPerm(user, screens) {
+  if (user.role === "admin")
+    return;
+  const perms = permsOf(user);
+  if (!screens.some((s) => perms.includes(s))) {
+    throw new Error("ليست لديك صلاحية الوصول إلى هذه البيانات");
+  }
+}
+async function notifyUsers(db, userIds, title, body) {
+  const unique = [...new Set(userIds)];
+  for (const userId of unique) {
+    await db.insert(notifications).values({ userId, title, body });
+  }
+}
+async function notifyByPermission(db, screen, title, body, excludeUserId) {
+  const all = await db.select().from(users);
+  const targets = all.filter((u) => u.active && u.id !== excludeUserId).filter((u) => u.role === "admin" || permsOf(u).includes(screen)).map((u) => u.id);
+  await notifyUsers(db, targets, title, body);
+}
+async function nextSerial(db, counterName, prefix, isUsed) {
+  const rows = await db.select().from(counters).where(import_drizzle_orm.eq(counters.name, counterName));
+  let value = (rows[0]?.value ?? 0) + 1;
+  let serial = `${prefix}-${String(value).padStart(4, "0")}`;
+  while (await isUsed(serial)) {
+    value += 1;
+    serial = `${prefix}-${String(value).padStart(4, "0")}`;
+  }
+  if (rows[0]) {
+    await db.update(counters).set({ value }).where(import_drizzle_orm.eq(counters.name, counterName));
+  } else {
+    await db.insert(counters).values({ name: counterName, value });
+  }
+  return serial;
+}
+function round2(n) {
+  return Math.round((n + Number.EPSILON) * 100) / 100;
+}
+var tokenField = import_zod.z.string().min(10).max(200);
+var DEFAULT_ACCOUNTS = [
+  ["12101001", "الصندوق", "asset"],
+  ["12201001", "البنك", "asset"],
+  ["12301", "العملاء", "asset"],
+  ["12401001", "المخزون", "asset"],
+  ["12501", "المشاريع تحت التنفيذ WIP", "asset"],
+  ["22101", "الموردون", "liability"],
+  ["22106001", "ضريبة القيمة المضافة المستحقة", "liability"],
+  ["31101001", "تكلفة المبيعات / المواد", "expense"],
+  ["31201001", "الرواتب والأجور", "expense"],
+  ["31301", "مصروفات تشغيلية", "expense"],
+  ["41101001", "إيرادات المبيعات والمشاريع", "revenue"],
+  ["41201", "إيرادات عقود الصيانة", "revenue"],
+  ["10101", "رأس المال", "equity"]
+];
+async function ensureAccounts(db) {
+  const existing = await db.select().from(accounts);
+  if (existing.length > 0)
+    return;
+  for (const [code, name, type] of DEFAULT_ACCOUNTS) {
+    await db.insert(accounts).values({
+      code,
+      name,
+      type
+    });
+  }
+}
+function todayStrServer() {
+  const d = new Date;
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${d.getFullYear()}-${m}-${day}`;
+}
+async function postJournal(db, opts) {
+  const accountRows = await db.select().from(accounts);
+  const nameByCode = new Map(accountRows.map((a) => [a.code, a.name]));
+  for (const line of opts.lines) {
+    if (line.debit === 0 && line.credit === 0)
+      continue;
+    await db.insert(journalEntries).values({
+      entryDate: opts.dateStr,
+      description: opts.description,
+      accountCode: line.accountCode,
+      accountName: nameByCode.get(line.accountCode) ?? "",
+      debit: round2(line.debit),
+      credit: round2(line.credit),
+      refType: opts.refType,
+      refId: opts.refId,
+      createdBy: opts.createdBy
+    });
+  }
+}
+var Actions = {
+  login: defineAction({
+    privileged: PRIV_LOGIN,
+    description: "Signs a user in with username and password against the shared server database and returns a session token.",
+    request: import_zod.z.object({
+      username: import_zod.z.string().trim().min(1).max(60),
+      password: import_zod.z.string().min(1).max(200)
+    }),
+    response: import_zod.z.object({ token: import_zod.z.string(), user: userOutSchema }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      await ensureSeed(ctx, db);
+      await enforceAdminIntegrity(db);
+      const rows = await db.select().from(users).where(import_drizzle_orm.eq(users.username, args.username));
+      const user = rows[0];
+      if (!user || !await verifySecret(args.password, user.passwordHash)) {
+        await audit(db, user?.id ?? null, args.username, "login_failed", "محاولة دخول فاشلة");
+        throw new Error("اسم المستخدم أو كلمة المرور غير صحيحة");
+      }
+      if (!user.active) {
+        await audit(db, user.id, user.username, "login_failed", "حساب موقوف");
+        throw new Error("هذا الحساب موقوف — راجع مدير النظام");
+      }
+      const token = "";
+      await audit(db, user.id, user.username, "login", "تسجيل دخول ناجح");
+      ctx.invalidateQueries();
+      return { token, user: userOut(user) };
+    }
+  }),
+  logout: defineAction({
+    description: "Signs the current session out and records it in the audit log.",
+    request: import_zod.z.object({ token: tokenField }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const user = await getAuth(ctx, args.token);
+      await audit(db, user.id, user.username, "logout", "تسجيل خروج");
+      return { ok: true };
+    }
+  }),
+  me: defineAction({
+    description: "Returns the signed-in user and their unread notification count.",
+    request: import_zod.z.object({ token: tokenField }),
+    response: import_zod.z.object({ user: userOutSchema, unread: import_zod.z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const user = await getAuth(ctx, args.token);
+      const notes = await db.select().from(notifications).where(import_drizzle_orm.eq(notifications.userId, user.id));
+      return {
+        user: userOut(user),
+        unread: notes.filter((n) => !n.read).length
+      };
+    }
+  }),
+  listUsers: defineAction({
+    description: "Lists all user accounts (Users screen permission required).",
+    request: import_zod.z.object({ token: tokenField }),
+    response: import_zod.z.object({ users: import_zod.z.array(userOutSchema) }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "users");
+      const rows = await db.select().from(users).orderBy(import_drizzle_orm.asc(users.id));
+      return { users: rows.map(userOut) };
+    }
+  }),
+  createUser: defineAction({
+    privileged: PRIV_HASH,
+    description: "Creates a user account with a unique username, a hashed password, a role and screen permissions.",
+    request: import_zod.z.object({
+      token: tokenField,
+      username: import_zod.z.string().trim().min(1).max(60),
+      password: import_zod.z.string().min(1).max(200),
+      fullName: import_zod.z.string().trim().min(1).max(120),
+      role: roleEnum,
+      phone: import_zod.z.string().max(30).default(""),
+      permissions: import_zod.z.array(permEnum).max(18)
+    }),
+    response: import_zod.z.object({ id: import_zod.z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "users");
+      if (caller.role !== "admin") {
+        if (args.role === "admin") {
+          await audit(db, caller.id, caller.username, "create_user_denied", "محاولة تعيين دور مدير النظام");
+          throw new Error("لا يمكنك تعيين دور مدير النظام");
+        }
+        if (args.permissions.includes("audit")) {
+          await audit(db, caller.id, caller.username, "create_user_denied", "محاولة منح صلاحية التقارير الرقابية");
+          throw new Error("صلاحية التقارير الرقابية يمنحها مدير النظام فقط");
+        }
+      }
+      const existing = await db.select().from(users).where(import_drizzle_orm.eq(users.username, args.username));
+      if (existing[0]) {
+        throw new Error("اسم المستخدم مستخدم مسبقًا — اختر اسمًا آخر");
+      }
+      const inserted = await db.insert(users).values({
+        username: args.username,
+        passwordHash: await hashSecret(args.password),
+        fullName: args.fullName,
+        role: args.role,
+        phone: args.phone,
+        permissions: JSON.stringify(args.permissions),
+        active: true,
+        rev: 1
+      }).returning({ id: users.id });
+      const row = inserted[0];
+      if (!row)
+        throw new Error("تعذّر إنشاء المستخدم");
+      await audit(db, caller.id, caller.username, "create_user", `إنشاء مستخدم: ${args.username} (${args.fullName})`);
+      ctx.invalidateQueries();
+      return { id: row.id };
+    }
+  }),
+  updateUser: defineAction({
+    privileged: PRIV_HASH,
+    description: "Edits a user account; any edit bumps the user's rev and revokes their existing sessions.",
+    request: import_zod.z.object({
+      token: tokenField,
+      id: import_zod.z.number().int().positive(),
+      fullName: import_zod.z.string().trim().min(1).max(120),
+      role: roleEnum,
+      phone: import_zod.z.string().max(30).default(""),
+      permissions: import_zod.z.array(permEnum).max(18),
+      active: import_zod.z.boolean(),
+      password: import_zod.z.string().max(200).optional()
+    }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "users");
+      const rows = await db.select().from(users).where(import_drizzle_orm.eq(users.id, args.id));
+      const target = rows[0];
+      if (!target)
+        throw new Error("المستخدم غير موجود");
+      if (target.username === "1") {
+        if (caller.role !== "admin") {
+          throw new Error("حساب مدير النظام (1) محمي ولا يمكن تعديله");
+        }
+        if (!args.password || args.password.length === 0) {
+          throw new Error("لحساب مدير النظام يمكن تغيير كلمة المرور فقط");
+        }
+        await db.update(users).set({ passwordHash: await hashSecret(args.password), rev: target.rev + 1 }).where(import_drizzle_orm.eq(users.id, args.id));
+        await audit(db, caller.id, caller.username, "update_user", "تغيير كلمة مرور مدير النظام");
+        ctx.invalidateQueries();
+        return { ok: true };
+      }
+      if (caller.role !== "admin") {
+        if (args.role === "admin") {
+          await audit(db, caller.id, caller.username, "update_user_denied", `محاولة تعيين دور مدير النظام للمستخدم ${target.username}`);
+          throw new Error("لا يمكنك تعيين دور مدير النظام");
+        }
+        if (args.permissions.includes("audit") && !permsOf(target).includes("audit")) {
+          await audit(db, caller.id, caller.username, "update_user_denied", `محاولة منح الرقابية للمستخدم ${target.username}`);
+          throw new Error("صلاحية التقارير الرقابية يمنحها مدير النظام فقط");
+        }
+      }
+      const patch = {
+        fullName: args.fullName,
+        role: args.role,
+        phone: args.phone,
+        permissions: JSON.stringify(args.permissions),
+        active: args.active,
+        rev: target.rev + 1
+      };
+      if (args.password && args.password.length > 0) {
+        patch.passwordHash = await hashSecret(args.password);
+      }
+      await db.update(users).set(patch).where(import_drizzle_orm.eq(users.id, args.id));
+      await audit(db, caller.id, caller.username, "update_user", `تعديل مستخدم: ${target.username}`);
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  deleteUser: defineAction({
+    description: "Deletes a user account permanently (system admin only; account 1 and users with assigned tasks are protected).",
+    request: import_zod.z.object({ token: tokenField, id: import_zod.z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "users");
+      const rows = await db.select().from(users).where(import_drizzle_orm.eq(users.id, args.id));
+      const target = rows[0];
+      if (!target)
+        throw new Error("المستخدم غير موجود");
+      if (target.username === "1") {
+        throw new Error("حساب مدير النظام (1) محمي ولا يمكن حذفه");
+      }
+      if (caller.role !== "admin") {
+        await audit(db, caller.id, caller.username, "delete_user_denied", `محاولة حذف المستخدم ${target.username}`);
+        throw new Error("حذف المستخدمين من صلاحية مدير النظام فقط");
+      }
+      const tasks = await db.select().from(assignments).where(import_drizzle_orm.eq(assignments.technicianId, args.id));
+      if (tasks.length > 0) {
+        throw new Error("لا يمكن حذف مستخدم لديه مهام مسندة — أوقفه بدلًا من حذفه");
+      }
+      await db.delete(users).where(import_drizzle_orm.eq(users.id, args.id));
+      await audit(db, caller.id, caller.username, "delete_user", `حذف مستخدم: ${target.username}`);
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  getSettings: defineAction({
+    privileged: PRIV_HASH,
+    description: "Returns the company settings used across screens and print templates.",
+    request: import_zod.z.object({ token: tokenField }),
+    response: import_zod.z.object({
+      companyName: import_zod.z.string(),
+      ownerName: import_zod.z.string(),
+      ownerPhone: import_zod.z.string(),
+      taxNumber: import_zod.z.string(),
+      crNumber: import_zod.z.string(),
+      city: import_zod.z.string(),
+      district: import_zod.z.string(),
+      street: import_zod.z.string(),
+      building: import_zod.z.string(),
+      postalCode: import_zod.z.string(),
+      subNumber: import_zod.z.string(),
+      currency: import_zod.z.string(),
+      taxRate: import_zod.z.number(),
+      openingBank: import_zod.z.number(),
+      openingCash: import_zod.z.number()
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      await getAuth(ctx, args.token);
+      await ensureSeed(ctx, db);
+      const rows = await db.select().from(settings).where(import_drizzle_orm.eq(settings.id, 1));
+      const s = rows[0];
+      if (!s)
+        throw new Error("الإعدادات غير موجودة");
+      return {
+        companyName: s.companyName,
+        ownerName: s.ownerName,
+        ownerPhone: s.ownerPhone,
+        taxNumber: s.taxNumber,
+        crNumber: s.crNumber,
+        city: s.city,
+        district: s.district,
+        street: s.street,
+        building: s.building,
+        postalCode: s.postalCode,
+        subNumber: s.subNumber,
+        currency: s.currency,
+        taxRate: s.taxRate,
+        openingBank: s.openingBank,
+        openingCash: s.openingCash
+      };
+    }
+  }),
+  verifySetupCode: defineAction({
+    privileged: PRIV_VERIFY,
+    description: "Checks the system-setup code (default 1805) before opening system setup.",
+    request: import_zod.z.object({ token: tokenField, code: import_zod.z.string().min(1).max(40) }),
+    response: import_zod.z.object({ valid: import_zod.z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "settings");
+      const rows = await db.select().from(settings).where(import_drizzle_orm.eq(settings.id, 1));
+      const s = rows[0];
+      const valid = s ? await verifySecret(args.code, s.setupCodeHash) : false;
+      if (!valid) {
+        await audit(db, caller.id, caller.username, "setup_code_failed", "رمز تهيئة غير صحيح");
+      }
+      return { valid };
+    }
+  }),
+  updateSettings: defineAction({
+    privileged: PRIV_VERIFY,
+    description: "Saves company data, tax rate and opening balances — requires the system-setup code.",
+    request: import_zod.z.object({
+      token: tokenField,
+      code: import_zod.z.string().min(1).max(40),
+      companyName: import_zod.z.string().trim().min(1).max(160),
+      ownerName: import_zod.z.string().max(120).default(""),
+      ownerPhone: import_zod.z.string().max(30).default(""),
+      taxNumber: import_zod.z.string().max(40).default(""),
+      crNumber: import_zod.z.string().max(40).default(""),
+      city: import_zod.z.string().max(80).default(""),
+      district: import_zod.z.string().max(80).default(""),
+      street: import_zod.z.string().max(120).default(""),
+      building: import_zod.z.string().max(40).default(""),
+      postalCode: import_zod.z.string().max(20).default(""),
+      subNumber: import_zod.z.string().max(20).default(""),
+      currency: import_zod.z.string().max(20).default("ر.س"),
+      taxRate: import_zod.z.number().min(0).max(100),
+      openingBank: import_zod.z.number().min(0),
+      openingCash: import_zod.z.number().min(0)
+    }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "settings");
+      const rows = await db.select().from(settings).where(import_drizzle_orm.eq(settings.id, 1));
+      const s = rows[0];
+      if (!s || !await verifySecret(args.code, s.setupCodeHash)) {
+        await audit(db, caller.id, caller.username, "setup_code_failed", "محاولة حفظ إعدادات برمز خاطئ");
+        throw new Error("رمز تهيئة النظام غير صحيح");
+      }
+      await db.update(settings).set({
+        companyName: args.companyName,
+        ownerName: args.ownerName,
+        ownerPhone: args.ownerPhone,
+        taxNumber: args.taxNumber,
+        crNumber: args.crNumber,
+        city: args.city,
+        district: args.district,
+        street: args.street,
+        building: args.building,
+        postalCode: args.postalCode,
+        subNumber: args.subNumber,
+        currency: args.currency,
+        taxRate: args.taxRate,
+        openingBank: args.openingBank,
+        openingCash: args.openingCash
+      }).where(import_drizzle_orm.eq(settings.id, 1));
+      await audit(db, caller.id, caller.username, "update_settings", "حفظ بيانات تهيئة النظام");
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  changeSetupCode: defineAction({
+    privileged: PRIV_HASH_VERIFY,
+    description: "Changes the system-setup code after verifying the current one.",
+    request: import_zod.z.object({
+      token: tokenField,
+      currentCode: import_zod.z.string().min(1).max(40),
+      newCode: import_zod.z.string().trim().min(4).max(40)
+    }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "settings");
+      const rows = await db.select().from(settings).where(import_drizzle_orm.eq(settings.id, 1));
+      const s = rows[0];
+      if (!s || !await verifySecret(args.currentCode, s.setupCodeHash)) {
+        throw new Error("الرمز الحالي غير صحيح");
+      }
+      await db.update(settings).set({ setupCodeHash: await hashSecret(args.newCode) }).where(import_drizzle_orm.eq(settings.id, 1));
+      await audit(db, caller.id, caller.username, "change_setup_code", "تغيير رمز تهيئة النظام");
+      return { ok: true };
+    }
+  }),
+  listClients: defineAction({
+    description: "Lists all clients.",
+    request: import_zod.z.object({ token: tokenField }),
+    response: import_zod.z.object({
+      clients: import_zod.z.array(import_zod.z.object({
+        id: import_zod.z.number(),
+        name: import_zod.z.string(),
+        phone: import_zod.z.string(),
+        taxNumber: import_zod.z.string(),
+        address: import_zod.z.string(),
+        openingBalance: import_zod.z.number(),
+        createdAt: import_zod.z.string()
+      }))
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["projects", "clients", "reports", "finance_approval", "accounts", "quotations"]);
+      const rows = await db.select().from(clients).orderBy(import_drizzle_orm.asc(clients.name));
+      return {
+        clients: rows.map((c) => ({
+          id: c.id,
+          name: c.name,
+          phone: c.phone,
+          taxNumber: c.taxNumber,
+          address: c.address,
+          openingBalance: c.openingBalance,
+          createdAt: c.createdAt.toISOString()
+        }))
+      };
+    }
+  }),
+  createClient: defineAction({
+    description: "Registers a new client in Projects management.",
+    request: import_zod.z.object({
+      token: tokenField,
+      name: import_zod.z.string().trim().min(1).max(160),
+      phone: import_zod.z.string().max(30).default(""),
+      taxNumber: import_zod.z.string().max(40).default(""),
+      address: import_zod.z.string().max(300).default(""),
+      openingBalance: import_zod.z.number().default(0)
+    }),
+    response: import_zod.z.object({ id: import_zod.z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["projects", "clients"]);
+      const inserted = await db.insert(clients).values({
+        name: args.name,
+        phone: args.phone,
+        taxNumber: args.taxNumber,
+        address: args.address,
+        openingBalance: args.openingBalance
+      }).returning({ id: clients.id });
+      const row = inserted[0];
+      if (!row)
+        throw new Error("تعذّر إنشاء العميل");
+      await audit(db, caller.id, caller.username, "create_client", `عميل جديد: ${args.name}`);
+      ctx.invalidateQueries();
+      return { id: row.id };
+    }
+  }),
+  updateClient: defineAction({
+    description: "Edits a client's data, including the opening balance.",
+    request: import_zod.z.object({
+      token: tokenField,
+      id: import_zod.z.number().int().positive(),
+      name: import_zod.z.string().trim().min(1).max(160),
+      phone: import_zod.z.string().max(30).default(""),
+      taxNumber: import_zod.z.string().max(40).default(""),
+      address: import_zod.z.string().max(300).default(""),
+      openingBalance: import_zod.z.number().default(0)
+    }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["projects", "clients", "finance_approval", "accounts"]);
+      await db.update(clients).set({
+        name: args.name,
+        phone: args.phone,
+        taxNumber: args.taxNumber,
+        address: args.address,
+        openingBalance: args.openingBalance
+      }).where(import_drizzle_orm.eq(clients.id, args.id));
+      await audit(db, caller.id, caller.username, "update_client", `تعديل عميل: ${args.name}`);
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  deleteClient: defineAction({
+    description: "Deletes a client that has no projects yet (delete protection).",
+    request: import_zod.z.object({ token: tokenField, id: import_zod.z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["projects", "clients"]);
+      const linked = await db.select().from(projects).where(import_drizzle_orm.eq(projects.clientId, args.id));
+      if (linked.length > 0) {
+        throw new Error("لا يمكن حذف عميل لديه مشاريع مسجلة");
+      }
+      await db.delete(clients).where(import_drizzle_orm.eq(clients.id, args.id));
+      await audit(db, caller.id, caller.username, "delete_client", `حذف عميل رقم ${args.id}`);
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  listProjects: defineAction({
+    description: "Lists projects with their client, assigned technicians and acceptance state.",
+    request: import_zod.z.object({ token: tokenField }),
+    response: import_zod.z.object({
+      projects: import_zod.z.array(import_zod.z.object({
+        id: import_zod.z.number(),
+        serial: import_zod.z.string(),
+        clientId: import_zod.z.number(),
+        clientName: import_zod.z.string(),
+        clientPhone: import_zod.z.string(),
+        type: import_zod.z.string(),
+        address: import_zod.z.string(),
+        description: import_zod.z.string(),
+        status: import_zod.z.string(),
+        siteReport: import_zod.z.string(),
+        inspectionReason: import_zod.z.string(),
+        decidedByName: import_zod.z.string(),
+        decidedAt: import_zod.z.string().nullable(),
+        createdAt: import_zod.z.string(),
+        assignments: import_zod.z.array(import_zod.z.object({
+          id: import_zod.z.number(),
+          technicianId: import_zod.z.number(),
+          technicianName: import_zod.z.string(),
+          technicianPhone: import_zod.z.string(),
+          acceptedAt: import_zod.z.string().nullable(),
+          acceptedName: import_zod.z.string()
+        }))
+      }))
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["projects", "quotations", "dashboard"]);
+      const projectRows = await db.select().from(projects).orderBy(import_drizzle_orm.desc(projects.id));
+      const clientRows = await db.select().from(clients);
+      const userRows = await db.select().from(users);
+      const assignmentRows = await db.select().from(assignments);
+      const clientById = new Map(clientRows.map((c) => [c.id, c]));
+      const userById = new Map(userRows.map((u) => [u.id, u]));
+      return {
+        projects: projectRows.map((p) => {
+          const client = clientById.get(p.clientId);
+          return {
+            id: p.id,
+            serial: p.serial,
+            clientId: p.clientId,
+            clientName: client?.name ?? "—",
+            clientPhone: client?.phone ?? "",
+            type: p.type,
+            address: p.address,
+            description: p.description,
+            status: p.status,
+            siteReport: p.siteReport,
+            inspectionReason: p.inspectionReason,
+            decidedByName: p.decidedByName,
+            decidedAt: p.decidedAt ? p.decidedAt.toISOString() : null,
+            createdAt: p.createdAt.toISOString(),
+            assignments: assignmentRows.filter((a) => a.projectId === p.id).map((a) => {
+              const tech = userById.get(a.technicianId);
+              return {
+                id: a.id,
+                technicianId: a.technicianId,
+                technicianName: tech?.fullName ?? "—",
+                technicianPhone: tech?.phone ?? "",
+                acceptedAt: a.acceptedAt ? a.acceptedAt.toISOString() : null,
+                acceptedName: a.acceptedName
+              };
+            })
+          };
+        })
+      };
+    }
+  }),
+  createProject: defineAction({
+    description: "Creates a project for a client with an automatic non-repeating serial (P-0001).",
+    request: import_zod.z.object({
+      token: tokenField,
+      clientId: import_zod.z.number().int().positive(),
+      type: import_zod.z.string().trim().min(1).max(120),
+      address: import_zod.z.string().max(300).default(""),
+      description: import_zod.z.string().max(1000).default(""),
+      serial: import_zod.z.string().trim().max(30).optional()
+    }),
+    response: import_zod.z.object({ id: import_zod.z.number(), serial: import_zod.z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "projects");
+      const clientRows = await db.select().from(clients).where(import_drizzle_orm.eq(clients.id, args.clientId));
+      if (!clientRows[0])
+        throw new Error("العميل غير موجود");
+      let serial = args.serial?.trim() ?? "";
+      if (serial) {
+        const used = await db.select().from(projects).where(import_drizzle_orm.eq(projects.serial, serial));
+        if (used[0])
+          throw new Error("رقم المشروع مستخدم مسبقًا — الأرقام لا تتكرر");
+      } else {
+        serial = await nextSerial(db, "P", "P", async (s) => {
+          const used = await db.select().from(projects).where(import_drizzle_orm.eq(projects.serial, s));
+          return !!used[0];
+        });
+      }
+      const inserted = await db.insert(projects).values({
+        serial,
+        clientId: args.clientId,
+        type: args.type,
+        address: args.address,
+        description: args.description,
+        status: "new",
+        createdBy: caller.id
+      }).returning({ id: projects.id });
+      const row = inserted[0];
+      if (!row)
+        throw new Error("تعذّر إنشاء المشروع");
+      await audit(db, caller.id, caller.username, "create_project", `مشروع جديد ${serial} للعميل ${clientRows[0].name}`);
+      ctx.invalidateQueries();
+      return { id: row.id, serial };
+    }
+  }),
+  updateProject: defineAction({
+    description: "Edits a project's type, address, description or serial (serial must stay unique).",
+    request: import_zod.z.object({
+      token: tokenField,
+      id: import_zod.z.number().int().positive(),
+      type: import_zod.z.string().trim().min(1).max(120),
+      address: import_zod.z.string().max(300).default(""),
+      description: import_zod.z.string().max(1000).default(""),
+      serial: import_zod.z.string().trim().min(1).max(30)
+    }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "projects");
+      const rows = await db.select().from(projects).where(import_drizzle_orm.eq(projects.id, args.id));
+      const project = rows[0];
+      if (!project)
+        throw new Error("المشروع غير موجود");
+      if (args.serial !== project.serial) {
+        const used = await db.select().from(projects).where(import_drizzle_orm.eq(projects.serial, args.serial));
+        if (used[0])
+          throw new Error("رقم المشروع مستخدم مسبقًا — الأرقام لا تتكرر");
+      }
+      await db.update(projects).set({
+        type: args.type,
+        address: args.address,
+        description: args.description,
+        serial: args.serial
+      }).where(import_drizzle_orm.eq(projects.id, args.id));
+      await audit(db, caller.id, caller.username, "update_project", `تعديل مشروع ${args.serial}`);
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  deleteProject: defineAction({
+    description: "Deletes a project only when no work has been done on it (no assignments, media or quotations).",
+    request: import_zod.z.object({ token: tokenField, id: import_zod.z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "projects");
+      const [asg, media, quotes] = await Promise.all([
+        db.select().from(assignments).where(import_drizzle_orm.eq(assignments.projectId, args.id)),
+        db.select().from(siteMedia).where(import_drizzle_orm.eq(siteMedia.projectId, args.id)),
+        db.select().from(quotations).where(import_drizzle_orm.eq(quotations.projectId, args.id))
+      ]);
+      if (asg.length > 0 || media.length > 0 || quotes.length > 0) {
+        throw new Error("لا يمكن حذف مشروع تم العمل عليه (إسناد/معاينة/عروض أسعار)");
+      }
+      await db.delete(projects).where(import_drizzle_orm.eq(projects.id, args.id));
+      await audit(db, caller.id, caller.username, "delete_project", `حذف مشروع رقم ${args.id}`);
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  assignTechnicians: defineAction({
+    description: "Assigns technicians to a project and notifies each of them in-system with the address, client name, phone and required work.",
+    request: import_zod.z.object({
+      token: tokenField,
+      projectId: import_zod.z.number().int().positive(),
+      technicianIds: import_zod.z.array(import_zod.z.number().int().positive()).min(1).max(20)
+    }),
+    response: import_zod.z.object({ assigned: import_zod.z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "projects");
+      const projectRows = await db.select().from(projects).where(import_drizzle_orm.eq(projects.id, args.projectId));
+      const project = projectRows[0];
+      if (!project)
+        throw new Error("المشروع غير موجود");
+      const clientRows = await db.select().from(clients).where(import_drizzle_orm.eq(clients.id, project.clientId));
+      const client = clientRows[0];
+      const existing = await db.select().from(assignments).where(import_drizzle_orm.eq(assignments.projectId, args.projectId));
+      const already = new Set(existing.map((a) => a.technicianId));
+      let assigned = 0;
+      for (const techId of args.technicianIds) {
+        if (already.has(techId))
+          continue;
+        const techRows = await db.select().from(users).where(import_drizzle_orm.eq(users.id, techId));
+        const tech = techRows[0];
+        if (!tech || !tech.active)
+          continue;
+        await db.insert(assignments).values({
+          projectId: args.projectId,
+          technicianId: techId
+        });
+        await notifyUsers(db, [techId], "مهمة جديدة", `مشروع ${project.serial} — العميل: ${client?.name ?? ""} (${client?.phone ?? ""}) — العنوان: ${project.address || client?.address || ""} — العمل المطلوب: ${project.type}${project.description ? ` — ${project.description}` : ""}`);
+        assigned += 1;
+      }
+      if (assigned === 0) {
+        throw new Error("الفنيون المحددون مسندون لهذا المشروع مسبقًا");
+      }
+      if (project.status === "new" || project.status === "inspection_rejected") {
+        await db.update(projects).set({ status: "assigned" }).where(import_drizzle_orm.eq(projects.id, args.projectId));
+      }
+      await audit(db, caller.id, caller.username, "assign_technicians", `إسناد ${assigned} فني للمشروع ${project.serial}`);
+      ctx.invalidateQueries();
+      return { assigned };
+    }
+  }),
+  removeAssignment: defineAction({
+    description: "Removes a technician assignment that has not been accepted yet.",
+    request: import_zod.z.object({ token: tokenField, assignmentId: import_zod.z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "projects");
+      const rows = await db.select().from(assignments).where(import_drizzle_orm.eq(assignments.id, args.assignmentId));
+      const assignment = rows[0];
+      if (!assignment)
+        throw new Error("الإسناد غير موجود");
+      if (assignment.acceptedAt) {
+        throw new Error("لا يمكن إزالة إسناد اعتمده الفني");
+      }
+      await db.delete(assignments).where(import_drizzle_orm.eq(assignments.id, args.assignmentId));
+      await audit(db, caller.id, caller.username, "remove_assignment", `إزالة إسناد رقم ${args.assignmentId}`);
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  listTechnicians: defineAction({
+    description: "Lists active users who can be assigned to projects (technicians).",
+    request: import_zod.z.object({ token: tokenField }),
+    response: import_zod.z.object({
+      technicians: import_zod.z.array(import_zod.z.object({
+        id: import_zod.z.number(),
+        fullName: import_zod.z.string(),
+        phone: import_zod.z.string(),
+        role: import_zod.z.string()
+      }))
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["projects", "my_tasks"]);
+      const rows = await db.select().from(users);
+      return {
+        technicians: rows.filter((u) => u.active && permsOf(u).includes("my_tasks")).map((u) => ({
+          id: u.id,
+          fullName: u.fullName,
+          phone: u.phone,
+          role: u.role
+        }))
+      };
+    }
+  }),
+  listMyTasks: defineAction({
+    description: "Lists the signed-in technician's assignments (or all assignments for projects managers) with project and client details.",
+    request: import_zod.z.object({ token: tokenField }),
+    response: import_zod.z.object({
+      tasks: import_zod.z.array(import_zod.z.object({
+        assignmentId: import_zod.z.number(),
+        projectId: import_zod.z.number(),
+        serial: import_zod.z.string(),
+        type: import_zod.z.string(),
+        address: import_zod.z.string(),
+        description: import_zod.z.string(),
+        status: import_zod.z.string(),
+        clientName: import_zod.z.string(),
+        clientPhone: import_zod.z.string(),
+        clientAddress: import_zod.z.string(),
+        technicianId: import_zod.z.number(),
+        technicianName: import_zod.z.string(),
+        acceptedAt: import_zod.z.string().nullable(),
+        acceptedName: import_zod.z.string(),
+        mediaCount: import_zod.z.number(),
+        siteReport: import_zod.z.string(),
+        createdAt: import_zod.z.string()
+      }))
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "my_tasks");
+      const seeAll = caller.role === "admin" || permsOf(caller).includes("projects");
+      const assignmentRows = await db.select().from(assignments).orderBy(import_drizzle_orm.desc(assignments.id));
+      const projectRows = await db.select().from(projects);
+      const clientRows = await db.select().from(clients);
+      const userRows = await db.select().from(users);
+      const mediaRows = await db.select().from(siteMedia);
+      const projectById = new Map(projectRows.map((p) => [p.id, p]));
+      const clientById = new Map(clientRows.map((c) => [c.id, c]));
+      const userById = new Map(userRows.map((u) => [u.id, u]));
+      const tasks = assignmentRows.filter((a) => seeAll || a.technicianId === caller.id).flatMap((a) => {
+        const project = projectById.get(a.projectId);
+        if (!project)
+          return [];
+        const client = clientById.get(project.clientId);
+        return [
+          {
+            assignmentId: a.id,
+            projectId: project.id,
+            serial: project.serial,
+            type: project.type,
+            address: project.address,
+            description: project.description,
+            status: project.status,
+            clientName: client?.name ?? "—",
+            clientPhone: client?.phone ?? "",
+            clientAddress: client?.address ?? "",
+            technicianId: a.technicianId,
+            technicianName: userById.get(a.technicianId)?.fullName ?? "—",
+            acceptedAt: a.acceptedAt ? a.acceptedAt.toISOString() : null,
+            acceptedName: a.acceptedName,
+            mediaCount: mediaRows.filter((m) => m.projectId === project.id).length,
+            siteReport: project.siteReport,
+            createdAt: a.createdAt.toISOString()
+          }
+        ];
+      });
+      return { tasks };
+    }
+  }),
+  acceptTask: defineAction({
+    description: "The assigned technician accepts a task with their own login; acceptance is recorded with name and time.",
+    request: import_zod.z.object({ token: tokenField, assignmentId: import_zod.z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "my_tasks");
+      const rows = await db.select().from(assignments).where(import_drizzle_orm.eq(assignments.id, args.assignmentId));
+      const assignment = rows[0];
+      if (!assignment)
+        throw new Error("المهمة غير موجودة");
+      if (assignment.technicianId !== caller.id) {
+        throw new Error("اعتماد المهمة يكون من الفني المسندة إليه فقط");
+      }
+      if (assignment.acceptedAt) {
+        throw new Error("هذه المهمة معتمدة مسبقًا");
+      }
+      await db.update(assignments).set({ acceptedAt: new Date, acceptedName: caller.fullName }).where(import_drizzle_orm.eq(assignments.id, args.assignmentId));
+      const projectRows = await db.select().from(projects).where(import_drizzle_orm.eq(projects.id, assignment.projectId));
+      await notifyByPermission(db, "projects", "اعتمد الفني المهمة", `اعتمد ${caller.fullName} مهمة المشروع ${projectRows[0]?.serial ?? ""}`, caller.id);
+      await audit(db, caller.id, caller.username, "accept_task", `اعتماد مهمة المشروع ${projectRows[0]?.serial ?? args.assignmentId}`);
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  uploadSiteMedia: defineAction({
+    privileged: [],
+    description: "Uploads a site photo or video from the technician's phone into server blob storage.",
+    request: import_zod.z.object({
+      token: tokenField,
+      projectId: import_zod.z.number().int().positive(),
+      kind: import_zod.z.enum(["photo", "video"]),
+      fileName: import_zod.z.string().max(200).default(""),
+      mimeType: import_zod.z.string().max(100).default(""),
+      dataBase64: import_zod.z.string().min(1).max(30000000)
+    }),
+    response: import_zod.z.object({ id: import_zod.z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["my_tasks", "projects"]);
+      if (!permsOf(caller).includes("projects") && caller.role !== "admin") {
+        const mine = await db.select().from(assignments).where(import_drizzle_orm.and(import_drizzle_orm.eq(assignments.projectId, args.projectId), import_drizzle_orm.eq(assignments.technicianId, caller.id)));
+        if (!mine[0])
+          throw new Error("يمكنك رفع وسائط لمشاريع مسندة إليك فقط");
+      }
+      const bytes = Buffer.from(args.dataBase64, "base64");
+      if (bytes.length === 0)
+        throw new Error("الملف فارغ");
+      if (bytes.length > 20 * 1024 * 1024) {
+        throw new Error("حجم الملف يتجاوز 20 ميجابايت");
+      }
+      const rand = import_node_crypto.randomBytes(6).toString("hex");
+      const key = `data:${args.mimeType || (args.kind === "photo" ? "image/jpeg" : "video/mp4")};base64,${args.dataBase64}`;
+      const inserted = await db.insert(siteMedia).values({
+        projectId: args.projectId,
+        blobKey: key,
+        kind: args.kind,
+        fileName: args.fileName,
+        mimeType: args.mimeType,
+        uploadedBy: caller.id,
+        uploadedByName: caller.fullName
+      }).returning({ id: siteMedia.id });
+      const row = inserted[0];
+      if (!row)
+        throw new Error("تعذّر حفظ الملف");
+      await audit(db, caller.id, caller.username, "upload_media", `رفع ${args.kind === "photo" ? "صورة" : "فيديو"} موقع للمشروع ${args.projectId}`);
+      ctx.invalidateQueries();
+      return { id: row.id };
+    }
+  }),
+  listSiteMedia: defineAction({
+    description: "Lists a project's site photos and videos with viewable URLs.",
+    request: import_zod.z.object({ token: tokenField, projectId: import_zod.z.number().int().positive() }),
+    response: import_zod.z.object({
+      media: import_zod.z.array(import_zod.z.object({
+        id: import_zod.z.number(),
+        kind: import_zod.z.string(),
+        fileName: import_zod.z.string(),
+        mimeType: import_zod.z.string(),
+        url: import_zod.z.string(),
+        uploadedByName: import_zod.z.string(),
+        uploadedBy: import_zod.z.number(),
+        createdAt: import_zod.z.string()
+      }))
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["my_tasks", "projects", "quotations"]);
+      const rows = await db.select().from(siteMedia).where(import_drizzle_orm.eq(siteMedia.projectId, args.projectId)).orderBy(import_drizzle_orm.asc(siteMedia.id));
+      const media = [];
+      for (const m of rows) {
+        media.push({
+          id: m.id,
+          kind: m.kind,
+          fileName: m.fileName,
+          mimeType: m.mimeType,
+          url: m.blobKey,
+          uploadedByName: m.uploadedByName,
+          uploadedBy: m.uploadedBy,
+          createdAt: m.createdAt.toISOString()
+        });
+      }
+      return { media };
+    }
+  }),
+  deleteSiteMedia: defineAction({
+    description: "Deletes one site photo or video (uploader or projects manager).",
+    request: import_zod.z.object({ token: tokenField, mediaId: import_zod.z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      const rows = await db.select().from(siteMedia).where(import_drizzle_orm.eq(siteMedia.id, args.mediaId));
+      const media = rows[0];
+      if (!media)
+        throw new Error("الملف غير موجود");
+      if (media.uploadedBy !== caller.id && !permsOf(caller).includes("projects") && caller.role !== "admin") {
+        throw new Error("لا يمكنك حذف ملف رفعه غيرك");
+      }
+      await db.delete(siteMedia).where(import_drizzle_orm.eq(siteMedia.id, args.mediaId));
+      await audit(db, caller.id, caller.username, "delete_media", `حذف ملف موقع رقم ${args.mediaId}`);
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  submitSiteReport: defineAction({
+    description: "Submits the site inspection report to the projects manager; requires at least one uploaded photo or video.",
+    request: import_zod.z.object({
+      token: tokenField,
+      projectId: import_zod.z.number().int().positive(),
+      report: import_zod.z.string().trim().min(1).max(2000)
+    }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "my_tasks");
+      const projectRows = await db.select().from(projects).where(import_drizzle_orm.eq(projects.id, args.projectId));
+      const project = projectRows[0];
+      if (!project)
+        throw new Error("المشروع غير موجود");
+      if (!permsOf(caller).includes("projects") && caller.role !== "admin") {
+        const mine = await db.select().from(assignments).where(import_drizzle_orm.and(import_drizzle_orm.eq(assignments.projectId, args.projectId), import_drizzle_orm.eq(assignments.technicianId, caller.id)));
+        if (!mine[0])
+          throw new Error("يمكنك إرسال تقارير لمشاريع مسندة إليك فقط");
+      }
+      const media = await db.select().from(siteMedia).where(import_drizzle_orm.eq(siteMedia.projectId, args.projectId));
+      if (media.length === 0) {
+        throw new Error("ارفع صورة واحدة على الأقل من الموقع قبل إرسال المعاينة");
+      }
+      await db.update(projects).set({ siteReport: args.report, status: "inspection_sent" }).where(import_drizzle_orm.eq(projects.id, args.projectId));
+      await notifyByPermission(db, "projects", "وصل تقرير معاينة", `أرسل ${caller.fullName} تقرير معاينة المشروع ${project.serial} — بانتظار قرار القبول أو الرفض`, caller.id);
+      await audit(db, caller.id, caller.username, "submit_inspection", `إرسال معاينة المشروع ${project.serial}`);
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  decideInspection: defineAction({
+    description: "Projects manager accepts or rejects a site inspection (rejection needs a documented reason).",
+    request: import_zod.z.object({
+      token: tokenField,
+      projectId: import_zod.z.number().int().positive(),
+      decision: import_zod.z.enum(["accepted", "rejected"]),
+      reason: import_zod.z.string().max(1000).default("")
+    }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "projects");
+      const projectRows = await db.select().from(projects).where(import_drizzle_orm.eq(projects.id, args.projectId));
+      const project = projectRows[0];
+      if (!project)
+        throw new Error("المشروع غير موجود");
+      if (project.status !== "inspection_sent") {
+        throw new Error("لا توجد معاينة مرسلة بانتظار القرار لهذا المشروع");
+      }
+      if (args.decision === "rejected" && !args.reason.trim()) {
+        throw new Error("اكتب سبب الرفض — الرفض يكون بسبب موثق");
+      }
+      await db.update(projects).set({
+        status: args.decision === "accepted" ? "inspection_accepted" : "inspection_rejected",
+        inspectionReason: args.decision === "rejected" ? args.reason : "",
+        decidedByName: caller.fullName,
+        decidedAt: new Date
+      }).where(import_drizzle_orm.eq(projects.id, args.projectId));
+      const assignmentRows = await db.select().from(assignments).where(import_drizzle_orm.eq(assignments.projectId, args.projectId));
+      await notifyUsers(db, assignmentRows.map((a) => a.technicianId), args.decision === "accepted" ? "قُبلت المعاينة" : "رُفضت المعاينة", args.decision === "accepted" ? `قبل مدير المشاريع معاينة المشروع ${project.serial} — يبدأ إعداد عرض السعر` : `رفض مدير المشاريع معاينة المشروع ${project.serial} — السبب: ${args.reason}`);
+      await audit(db, caller.id, caller.username, args.decision === "accepted" ? "inspection_accepted" : "inspection_rejected", `${args.decision === "accepted" ? "قبول" : "رفض"} معاينة المشروع ${project.serial}${args.reason ? ` — ${args.reason}` : ""}`);
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  listItems: defineAction({
+    description: "Lists the materials/items catalog with stock quantities.",
+    request: import_zod.z.object({ token: tokenField }),
+    response: import_zod.z.object({
+      items: import_zod.z.array(import_zod.z.object({
+        id: import_zod.z.number(),
+        code: import_zod.z.string(),
+        name: import_zod.z.string(),
+        unit: import_zod.z.string(),
+        salePrice: import_zod.z.number(),
+        costPrice: import_zod.z.number(),
+        stock: import_zod.z.number()
+      }))
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["items", "quotations", "disbursement"]);
+      const rows = await db.select().from(items).orderBy(import_drizzle_orm.asc(items.code));
+      return {
+        items: rows.map((i) => ({
+          id: i.id,
+          code: i.code,
+          name: i.name,
+          unit: i.unit,
+          salePrice: i.salePrice,
+          costPrice: i.costPrice,
+          stock: i.stock
+        }))
+      };
+    }
+  }),
+  createItem: defineAction({
+    description: "Adds a catalog item with an automatic non-repeating code (ITM-0001) unless a unique code is given.",
+    request: import_zod.z.object({
+      token: tokenField,
+      code: import_zod.z.string().trim().max(30).optional(),
+      name: import_zod.z.string().trim().min(1).max(200),
+      unit: import_zod.z.string().trim().min(1).max(30).default("حبة"),
+      salePrice: import_zod.z.number().min(0).default(0),
+      costPrice: import_zod.z.number().min(0).default(0),
+      stock: import_zod.z.number().min(0).default(0)
+    }),
+    response: import_zod.z.object({ id: import_zod.z.number(), code: import_zod.z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "items");
+      let code = args.code?.trim() ?? "";
+      if (code) {
+        const used = await db.select().from(items).where(import_drizzle_orm.eq(items.code, code));
+        if (used[0])
+          throw new Error("كود الصنف مستخدم مسبقًا — الأكواد لا تتكرر");
+      } else {
+        code = await nextSerial(db, "ITM", "ITM", async (s) => {
+          const used = await db.select().from(items).where(import_drizzle_orm.eq(items.code, s));
+          return !!used[0];
+        });
+      }
+      const inserted = await db.insert(items).values({
+        code,
+        name: args.name,
+        unit: args.unit,
+        salePrice: args.salePrice,
+        costPrice: args.costPrice,
+        stock: args.stock
+      }).returning({ id: items.id });
+      const row = inserted[0];
+      if (!row)
+        throw new Error("تعذّر إنشاء الصنف");
+      await audit(db, caller.id, caller.username, "create_item", `صنف جديد ${code}: ${args.name}`);
+      ctx.invalidateQueries();
+      return { id: row.id, code };
+    }
+  }),
+  updateItem: defineAction({
+    description: "Edits a catalog item (name, unit, prices, stock, code — code must stay unique).",
+    request: import_zod.z.object({
+      token: tokenField,
+      id: import_zod.z.number().int().positive(),
+      code: import_zod.z.string().trim().min(1).max(30),
+      name: import_zod.z.string().trim().min(1).max(200),
+      unit: import_zod.z.string().trim().min(1).max(30),
+      salePrice: import_zod.z.number().min(0),
+      costPrice: import_zod.z.number().min(0),
+      stock: import_zod.z.number().min(0)
+    }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "items");
+      const rows = await db.select().from(items).where(import_drizzle_orm.eq(items.id, args.id));
+      const item = rows[0];
+      if (!item)
+        throw new Error("الصنف غير موجود");
+      if (args.code !== item.code) {
+        const used = await db.select().from(items).where(import_drizzle_orm.eq(items.code, args.code));
+        if (used[0])
+          throw new Error("كود الصنف مستخدم مسبقًا — الأكواد لا تتكرر");
+      }
+      await db.update(items).set({
+        code: args.code,
+        name: args.name,
+        unit: args.unit,
+        salePrice: args.salePrice,
+        costPrice: args.costPrice,
+        stock: args.stock
+      }).where(import_drizzle_orm.eq(items.id, args.id));
+      await audit(db, caller.id, caller.username, "update_item", `تعديل صنف ${args.code}: ${args.name}`);
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  deleteItem: defineAction({
+    description: "Deletes a catalog item only when it has no movements in quotations, disbursements or returns.",
+    request: import_zod.z.object({ token: tokenField, id: import_zod.z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "items");
+      const used = await db.select().from(quotationItems).where(import_drizzle_orm.eq(quotationItems.itemId, args.id));
+      if (used.length > 0) {
+        throw new Error("لا يمكن حذف صنف له حركات في عروض الأسعار");
+      }
+      await db.delete(items).where(import_drizzle_orm.eq(items.id, args.id));
+      await audit(db, caller.id, caller.username, "delete_item", `حذف صنف رقم ${args.id}`);
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  importItems: defineAction({
+    description: "Imports catalog items in bulk (CSV rows), reporting imported, duplicate and rejected counts.",
+    request: import_zod.z.object({
+      token: tokenField,
+      rows: import_zod.z.array(import_zod.z.object({
+        code: import_zod.z.string().max(30).default(""),
+        name: import_zod.z.string().max(200).default(""),
+        unit: import_zod.z.string().max(30).default("حبة"),
+        salePrice: import_zod.z.number().min(0).default(0),
+        costPrice: import_zod.z.number().min(0).default(0),
+        stock: import_zod.z.number().min(0).default(0)
+      })).max(1000)
+    }),
+    response: import_zod.z.object({
+      imported: import_zod.z.number(),
+      duplicates: import_zod.z.number(),
+      rejected: import_zod.z.number()
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "items");
+      let imported = 0;
+      let duplicates = 0;
+      let rejected = 0;
+      for (const row of args.rows) {
+        const name = row.name.trim();
+        if (!name) {
+          rejected += 1;
+          continue;
+        }
+        let code = row.code.trim();
+        if (code) {
+          const used = await db.select().from(items).where(import_drizzle_orm.eq(items.code, code));
+          if (used[0]) {
+            duplicates += 1;
+            continue;
+          }
+        } else {
+          code = await nextSerial(db, "ITM", "ITM", async (s) => {
+            const used = await db.select().from(items).where(import_drizzle_orm.eq(items.code, s));
+            return !!used[0];
+          });
+        }
+        await db.insert(items).values({
+          code,
+          name,
+          unit: row.unit.trim() || "حبة",
+          salePrice: row.salePrice,
+          costPrice: row.costPrice,
+          stock: row.stock
+        });
+        imported += 1;
+      }
+      await audit(db, caller.id, caller.username, "import_items", `استيراد أصناف: ${imported} مستورد، ${duplicates} مكرر، ${rejected} مرفوض`);
+      ctx.invalidateQueries();
+      return { imported, duplicates, rejected };
+    }
+  }),
+  listQuotations: defineAction({
+    description: "Lists quotations with project, client, line items and disbursement progress.",
+    request: import_zod.z.object({ token: tokenField }),
+    response: import_zod.z.object({
+      quotations: import_zod.z.array(import_zod.z.object({
+        id: import_zod.z.number(),
+        serial: import_zod.z.string(),
+        revision: import_zod.z.string(),
+        supersededBy: import_zod.z.number().nullable(),
+        projectId: import_zod.z.number(),
+        projectSerial: import_zod.z.string(),
+        projectType: import_zod.z.string(),
+        clientId: import_zod.z.number(),
+        clientName: import_zod.z.string(),
+        clientPhone: import_zod.z.string(),
+        status: import_zod.z.string(),
+        taxRate: import_zod.z.number(),
+        subtotal: import_zod.z.number(),
+        maintenanceIncluded: import_zod.z.boolean(),
+        maintenanceType: import_zod.z.string(),
+        maintenanceAmount: import_zod.z.number(),
+        maintenanceMonths: import_zod.z.number(),
+        taxAmount: import_zod.z.number(),
+        total: import_zod.z.number(),
+        returnsValue: import_zod.z.number(),
+        netTotal: import_zod.z.number(),
+        clientNote: import_zod.z.string(),
+        gmReason: import_zod.z.string(),
+        createdAt: import_zod.z.string(),
+        updatedAt: import_zod.z.string(),
+        items: import_zod.z.array(import_zod.z.object({
+          id: import_zod.z.number(),
+          itemId: import_zod.z.number().nullable(),
+          name: import_zod.z.string(),
+          unit: import_zod.z.string(),
+          qty: import_zod.z.number(),
+          unitPrice: import_zod.z.number(),
+          disbursed: import_zod.z.number(),
+          returned: import_zod.z.number()
+        }))
+      }))
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, [
+        "quotations",
+        "approval",
+        "disbursement",
+        "returns",
+        "contracts",
+        "finance_approval",
+        "reports",
+        "accounts"
+      ]);
+      const quoteRows = await db.select().from(quotations).orderBy(import_drizzle_orm.desc(quotations.id));
+      const projectRows = await db.select().from(projects);
+      const clientRows = await db.select().from(clients);
+      const itemRows = await db.select().from(quotationItems);
+      const disbRows = await db.select().from(disbursements);
+      const returnRows = await db.select().from(materialReturns);
+      const projectById = new Map(projectRows.map((p) => [p.id, p]));
+      const clientById = new Map(clientRows.map((c) => [c.id, c]));
+      return {
+        quotations: quoteRows.map((q) => {
+          const project = projectById.get(q.projectId);
+          const client = project ? clientById.get(project.clientId) : undefined;
+          const items2 = itemRows.filter((i) => i.quotationId === q.id).map((i) => ({
+            id: i.id,
+            itemId: i.itemId,
+            name: i.name,
+            unit: i.unit,
+            qty: i.qty,
+            unitPrice: i.unitPrice,
+            disbursed: disbRows.filter((d) => d.quotationItemId === i.id).reduce((s, d) => s + d.qty, 0),
+            returned: returnRows.filter((r) => r.quotationItemId === i.id).reduce((s, r) => s + r.qty, 0)
+          }));
+          const returnsValue = round2(items2.reduce((s, i) => s + i.returned * i.unitPrice * (1 + q.taxRate / 100), 0));
+          return {
+            id: q.id,
+            serial: q.serial,
+            revision: q.revision,
+            supersededBy: q.supersededBy,
+            projectId: q.projectId,
+            projectSerial: project?.serial ?? "—",
+            projectType: project?.type ?? "",
+            clientId: project?.clientId ?? 0,
+            clientName: client?.name ?? "—",
+            clientPhone: client?.phone ?? "",
+            status: q.status,
+            taxRate: q.taxRate,
+            subtotal: q.subtotal,
+            maintenanceIncluded: q.maintenanceIncluded,
+            maintenanceType: q.maintenanceType,
+            maintenanceAmount: q.maintenanceAmount,
+            maintenanceMonths: q.maintenanceMonths,
+            taxAmount: q.taxAmount,
+            total: q.total,
+            returnsValue,
+            netTotal: round2(q.total - returnsValue),
+            clientNote: q.clientNote,
+            gmReason: q.gmReason,
+            createdAt: q.createdAt.toISOString(),
+            updatedAt: q.updatedAt.toISOString(),
+            items: items2
+          };
+        })
+      };
+    }
+  }),
+  createQuotation: defineAction({
+    description: "Creates a quotation (draft) for a project whose site inspection was accepted, with material lines and an optional maintenance contract.",
+    request: import_zod.z.object({
+      token: tokenField,
+      projectId: import_zod.z.number().int().positive(),
+      items: import_zod.z.array(import_zod.z.object({
+        itemId: import_zod.z.number().int().positive().nullable().default(null),
+        name: import_zod.z.string().trim().min(1).max(200),
+        unit: import_zod.z.string().max(30).default(""),
+        qty: import_zod.z.number().positive(),
+        unitPrice: import_zod.z.number().min(0)
+      })).min(1).max(200),
+      maintenanceIncluded: import_zod.z.boolean().default(false),
+      maintenanceType: import_zod.z.string().max(120).default(""),
+      maintenanceAmount: import_zod.z.number().min(0).default(0),
+      maintenanceMonths: import_zod.z.number().int().min(0).max(120).default(0)
+    }),
+    response: import_zod.z.object({ id: import_zod.z.number(), serial: import_zod.z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "quotations");
+      const projectRows = await db.select().from(projects).where(import_drizzle_orm.eq(projects.id, args.projectId));
+      const project = projectRows[0];
+      if (!project)
+        throw new Error("المشروع غير موجود");
+      if (project.status !== "inspection_accepted") {
+        throw new Error("يُنشأ عرض السعر بعد قبول معاينة الموقع من مدير المشاريع");
+      }
+      const settingsRows = await db.select().from(settings).where(import_drizzle_orm.eq(settings.id, 1));
+      const taxRate = settingsRows[0]?.taxRate ?? 15;
+      const subtotal = round2(args.items.reduce((s, i) => s + i.qty * i.unitPrice, 0));
+      const maintenanceAmount = args.maintenanceIncluded ? args.maintenanceAmount : 0;
+      const taxAmount = round2((subtotal + maintenanceAmount) * (taxRate / 100));
+      const total = round2(subtotal + maintenanceAmount + taxAmount);
+      const serial = await nextSerial(db, "Q", "Q", async (s) => {
+        const used = await db.select().from(quotations).where(import_drizzle_orm.eq(quotations.serial, s));
+        return !!used[0];
+      });
+      const inserted = await db.insert(quotations).values({
+        serial,
+        revision: "R1",
+        projectId: args.projectId,
+        status: "draft",
+        taxRate,
+        subtotal,
+        maintenanceIncluded: args.maintenanceIncluded,
+        maintenanceType: args.maintenanceIncluded ? args.maintenanceType : "",
+        maintenanceAmount,
+        maintenanceMonths: args.maintenanceIncluded ? args.maintenanceMonths : 0,
+        taxAmount,
+        total,
+        createdBy: caller.id
+      }).returning({ id: quotations.id });
+      const row = inserted[0];
+      if (!row)
+        throw new Error("تعذّر إنشاء عرض السعر");
+      for (const item of args.items) {
+        await db.insert(quotationItems).values({
+          quotationId: row.id,
+          itemId: item.itemId,
+          name: item.name,
+          unit: item.unit,
+          qty: item.qty,
+          unitPrice: item.unitPrice
+        });
+      }
+      await audit(db, caller.id, caller.username, "create_quotation", `عرض سعر جديد ${serial} للمشروع ${project.serial} — الإجمالي ${total}`);
+      ctx.invalidateQueries();
+      return { id: row.id, serial };
+    }
+  }),
+  updateQuotation: defineAction({
+    description: "Edits a draft quotation's lines and maintenance contract, recalculating totals.",
+    request: import_zod.z.object({
+      token: tokenField,
+      id: import_zod.z.number().int().positive(),
+      items: import_zod.z.array(import_zod.z.object({
+        itemId: import_zod.z.number().int().positive().nullable().default(null),
+        name: import_zod.z.string().trim().min(1).max(200),
+        unit: import_zod.z.string().max(30).default(""),
+        qty: import_zod.z.number().positive(),
+        unitPrice: import_zod.z.number().min(0)
+      })).min(1).max(200),
+      maintenanceIncluded: import_zod.z.boolean().default(false),
+      maintenanceType: import_zod.z.string().max(120).default(""),
+      maintenanceAmount: import_zod.z.number().min(0).default(0),
+      maintenanceMonths: import_zod.z.number().int().min(0).max(120).default(0)
+    }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "quotations");
+      const rows = await db.select().from(quotations).where(import_drizzle_orm.eq(quotations.id, args.id));
+      const quotation = rows[0];
+      if (!quotation)
+        throw new Error("عرض السعر غير موجود");
+      if (quotation.status !== "draft") {
+        throw new Error("لا يمكن تعديل عرض سعر بعد إرساله");
+      }
+      const subtotal = round2(args.items.reduce((s, i) => s + i.qty * i.unitPrice, 0));
+      const maintenanceAmount = args.maintenanceIncluded ? args.maintenanceAmount : 0;
+      const taxAmount = round2((subtotal + maintenanceAmount) * (quotation.taxRate / 100));
+      const total = round2(subtotal + maintenanceAmount + taxAmount);
+      await db.delete(quotationItems).where(import_drizzle_orm.eq(quotationItems.quotationId, args.id));
+      for (const item of args.items) {
+        await db.insert(quotationItems).values({
+          quotationId: args.id,
+          itemId: item.itemId,
+          name: item.name,
+          unit: item.unit,
+          qty: item.qty,
+          unitPrice: item.unitPrice
+        });
+      }
+      await db.update(quotations).set({
+        subtotal,
+        maintenanceIncluded: args.maintenanceIncluded,
+        maintenanceType: args.maintenanceIncluded ? args.maintenanceType : "",
+        maintenanceAmount,
+        maintenanceMonths: args.maintenanceIncluded ? args.maintenanceMonths : 0,
+        taxAmount,
+        total,
+        updatedAt: new Date
+      }).where(import_drizzle_orm.eq(quotations.id, args.id));
+      await audit(db, caller.id, caller.username, "update_quotation", `تعديل عرض السعر ${quotation.serial}`);
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  createQuotationRevision: defineAction({
+    description: "Issues a new revision (R2, R3…) of a quotation: copies it with its lines as a fresh draft with the next revision label, marks the old one superseded and logs it in the audit trail.",
+    request: import_zod.z.object({ token: tokenField, id: import_zod.z.number().int().positive() }),
+    response: import_zod.z.object({ id: import_zod.z.number(), serial: import_zod.z.string(), revision: import_zod.z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "quotations");
+      const rows = await db.select().from(quotations).where(import_drizzle_orm.eq(quotations.id, args.id));
+      const source = rows[0];
+      if (!source)
+        throw new Error("عرض السعر غير موجود");
+      if (source.supersededBy) {
+        throw new Error("صدرت مراجعة أحدث لهذا العرض — أنشئ المراجعة من أحدث نسخة");
+      }
+      if (source.status === "gm_approved" || source.status === "financially_approved") {
+        throw new Error("لا تُنشأ مراجعات لعرض معمّد أو معتمد ماليًا");
+      }
+      const n = Number(source.revision.replace(/^R/, "")) || 1;
+      const revision = `R${n + 1}`;
+      const settingsRows = await db.select().from(settings).where(import_drizzle_orm.eq(settings.id, 1));
+      const taxRate = settingsRows[0]?.taxRate ?? 15;
+      const serial = await nextSerial(db, "Q", "Q", async (s) => {
+        const used = await db.select().from(quotations).where(import_drizzle_orm.eq(quotations.serial, s));
+        return !!used[0];
+      });
+      const inserted = await db.insert(quotations).values({
+        serial,
+        revision,
+        projectId: source.projectId,
+        status: "draft",
+        taxRate,
+        subtotal: source.subtotal,
+        maintenanceIncluded: source.maintenanceIncluded,
+        maintenanceType: source.maintenanceType,
+        maintenanceAmount: source.maintenanceAmount,
+        maintenanceMonths: source.maintenanceMonths,
+        taxAmount: source.taxAmount,
+        total: source.total,
+        createdBy: caller.id
+      }).returning({ id: quotations.id });
+      const row = inserted[0];
+      if (!row)
+        throw new Error("تعذّر إنشاء المراجعة");
+      const lines = await db.select().from(quotationItems).where(import_drizzle_orm.eq(quotationItems.quotationId, args.id));
+      for (const line of lines) {
+        await db.insert(quotationItems).values({
+          quotationId: row.id,
+          itemId: line.itemId,
+          name: line.name,
+          unit: line.unit,
+          qty: line.qty,
+          unitPrice: line.unitPrice
+        });
+      }
+      await db.update(quotations).set({ supersededBy: row.id }).where(import_drizzle_orm.eq(quotations.id, args.id));
+      await audit(db, caller.id, caller.username, "quotation_revision", `إصدار مراجعة ${revision} من عرض السعر ${source.serial} ${source.revision} — العرض الجديد ${serial}`);
+      ctx.invalidateQueries();
+      return { id: row.id, serial, revision };
+    }
+  }),
+  deleteQuotation: defineAction({
+    description: "Deletes a draft quotation that was never sent.",
+    request: import_zod.z.object({ token: tokenField, id: import_zod.z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "quotations");
+      const rows = await db.select().from(quotations).where(import_drizzle_orm.eq(quotations.id, args.id));
+      const quotation = rows[0];
+      if (!quotation)
+        throw new Error("عرض السعر غير موجود");
+      if (quotation.status !== "draft") {
+        throw new Error("لا يمكن حذف عرض سعر بعد إرساله");
+      }
+      await db.delete(quotationItems).where(import_drizzle_orm.eq(quotationItems.quotationId, args.id));
+      await db.delete(quotations).where(import_drizzle_orm.eq(quotations.id, args.id));
+      await audit(db, caller.id, caller.username, "delete_quotation", `حذف عرض السعر ${quotation.serial}`);
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  sendQuotation: defineAction({
+    description: "Sends a draft quotation to the client (draft → sent).",
+    request: import_zod.z.object({ token: tokenField, id: import_zod.z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "quotations");
+      const rows = await db.select().from(quotations).where(import_drizzle_orm.eq(quotations.id, args.id));
+      const quotation = rows[0];
+      if (!quotation)
+        throw new Error("عرض السعر غير موجود");
+      if (quotation.status !== "draft") {
+        throw new Error("الإرسال يكون من حالة المسودة فقط");
+      }
+      await db.update(quotations).set({ status: "sent", updatedAt: new Date }).where(import_drizzle_orm.eq(quotations.id, args.id));
+      await audit(db, caller.id, caller.username, "send_quotation", `إرسال عرض السعر ${quotation.serial} للعميل`);
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  clientDecision: defineAction({
+    description: "Records the client's acceptance or rejection of a sent quotation; acceptance notifies the GM, Accounts and Secretariat.",
+    request: import_zod.z.object({
+      token: tokenField,
+      id: import_zod.z.number().int().positive(),
+      decision: import_zod.z.enum(["accepted", "rejected"]),
+      note: import_zod.z.string().max(1000).default("")
+    }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "quotations");
+      const rows = await db.select().from(quotations).where(import_drizzle_orm.eq(quotations.id, args.id));
+      const quotation = rows[0];
+      if (!quotation)
+        throw new Error("عرض السعر غير موجود");
+      if (quotation.status !== "sent") {
+        throw new Error("رد العميل يُسجَّل على عرض مُرسل فقط");
+      }
+      await db.update(quotations).set({
+        status: args.decision === "accepted" ? "client_accepted" : "client_rejected",
+        clientNote: args.note,
+        updatedAt: new Date
+      }).where(import_drizzle_orm.eq(quotations.id, args.id));
+      if (args.decision === "accepted") {
+        const title = "قبل العميل عرض السعر";
+        const body = `قبل العميل عرض السعر ${quotation.serial} بإجمالي ${quotation.total} — بانتظار تعميد المدير العام وبدء تجهيز المواد والعقود`;
+        await notifyByPermission(db, "approval", title, body, caller.id);
+        await notifyByPermission(db, "accounts", title, body, caller.id);
+        await notifyByPermission(db, "contracts", title, body, caller.id);
+      }
+      await audit(db, caller.id, caller.username, args.decision === "accepted" ? "client_accepted" : "client_rejected", `${args.decision === "accepted" ? "قبول" : "رفض"} العميل لعرض السعر ${quotation.serial}`);
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  gmDecision: defineAction({
+    description: "GM electronic approval (تعميد) or rejection with reason of a client-accepted quotation; approval auto-creates the maintenance contract and notifies Accounts, storekeeper and Secretariat.",
+    request: import_zod.z.object({
+      token: tokenField,
+      id: import_zod.z.number().int().positive(),
+      decision: import_zod.z.enum(["approved", "rejected"]),
+      reason: import_zod.z.string().max(1000).default("")
+    }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "approval");
+      if (caller.role !== "gm" && caller.role !== "admin") {
+        throw new Error(args.decision === "approved" ? "التعميد الإلكتروني من صلاحيات المدير العام ومدير النظام فقط — سجّل الدخول بحساب المدير العام." : "رفض التعميد من صلاحيات المدير العام ومدير النظام فقط — سجّل الدخول بحساب المدير العام.");
+      }
+      const rows = await db.select().from(quotations).where(import_drizzle_orm.eq(quotations.id, args.id));
+      const quotation = rows[0];
+      if (!quotation)
+        throw new Error("عرض السعر غير موجود");
+      if (quotation.status !== "client_accepted") {
+        throw new Error("التعميد يكون على عرض قبله العميل فقط");
+      }
+      if (args.decision === "rejected" && !args.reason.trim()) {
+        throw new Error("اكتب سبب رفض التعميد");
+      }
+      await db.update(quotations).set({
+        status: args.decision === "approved" ? "gm_approved" : "gm_rejected",
+        gmReason: args.decision === "rejected" ? args.reason : "",
+        updatedAt: new Date
+      }).where(import_drizzle_orm.eq(quotations.id, args.id));
+      if (args.decision === "approved") {
+        if (quotation.maintenanceIncluded) {
+          const existing = await db.select().from(contracts).where(import_drizzle_orm.eq(contracts.quotationId, args.id));
+          if (!existing[0]) {
+            const projectRows = await db.select().from(projects).where(import_drizzle_orm.eq(projects.id, quotation.projectId));
+            const clientRows = projectRows[0] ? await db.select().from(clients).where(import_drizzle_orm.eq(clients.id, projectRows[0].clientId)) : [];
+            const serial = await nextSerial(db, "C", "C", async (s) => {
+              const used = await db.select().from(contracts).where(import_drizzle_orm.eq(contracts.serial, s));
+              return !!used[0];
+            });
+            await db.insert(contracts).values({
+              serial,
+              quotationId: args.id,
+              projectId: quotation.projectId,
+              type: "عقد صيانة",
+              title: `عقد صيانة ${quotation.maintenanceType || ""} — ${clientRows[0]?.name ?? ""} (${quotation.maintenanceMonths} شهر)`,
+              status: "prepared",
+              autoCreated: true
+            });
+          }
+        }
+        const title = "تم تعميد عرض السعر";
+        const body = `عمّد المدير العام عرض السعر ${quotation.serial} — ابدأوا صرف المواد وتجهيز العقود`;
+        await notifyByPermission(db, "disbursement", title, body, caller.id);
+        await notifyByPermission(db, "accounts", title, body, caller.id);
+        await notifyByPermission(db, "contracts", title, body, caller.id);
+      }
+      await audit(db, caller.id, caller.username, args.decision === "approved" ? "gm_approved" : "gm_rejected", `${args.decision === "approved" ? "تعميد" : "رفض تعميد"} عرض السعر ${quotation.serial}${args.reason ? ` — ${args.reason}` : ""}`);
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  getQuotationDetail: defineAction({
+    description: "Returns one quotation with per-line disbursed/returned quantities and the disbursement and return records.",
+    request: import_zod.z.object({ token: tokenField, id: import_zod.z.number().int().positive() }),
+    response: import_zod.z.object({
+      disbursements: import_zod.z.array(import_zod.z.object({
+        id: import_zod.z.number(),
+        quotationItemId: import_zod.z.number(),
+        itemName: import_zod.z.string(),
+        qty: import_zod.z.number(),
+        createdByName: import_zod.z.string(),
+        createdAt: import_zod.z.string()
+      })),
+      returns: import_zod.z.array(import_zod.z.object({
+        id: import_zod.z.number(),
+        quotationItemId: import_zod.z.number(),
+        itemName: import_zod.z.string(),
+        qty: import_zod.z.number(),
+        note: import_zod.z.string(),
+        createdByName: import_zod.z.string(),
+        createdAt: import_zod.z.string()
+      }))
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, [
+        "quotations",
+        "approval",
+        "disbursement",
+        "returns",
+        "finance_approval",
+        "reports"
+      ]);
+      const itemRows = await db.select().from(quotationItems).where(import_drizzle_orm.eq(quotationItems.quotationId, args.id));
+      const itemName = new Map(itemRows.map((i) => [i.id, i.name]));
+      const disbRows = await db.select().from(disbursements).where(import_drizzle_orm.eq(disbursements.quotationId, args.id)).orderBy(import_drizzle_orm.asc(disbursements.id));
+      const returnRows = await db.select().from(materialReturns).where(import_drizzle_orm.eq(materialReturns.quotationId, args.id)).orderBy(import_drizzle_orm.asc(materialReturns.id));
+      return {
+        disbursements: disbRows.map((d) => ({
+          id: d.id,
+          quotationItemId: d.quotationItemId,
+          itemName: itemName.get(d.quotationItemId) ?? "—",
+          qty: d.qty,
+          createdByName: d.createdByName,
+          createdAt: d.createdAt.toISOString()
+        })),
+        returns: returnRows.map((r) => ({
+          id: r.id,
+          quotationItemId: r.quotationItemId,
+          itemName: itemName.get(r.quotationItemId) ?? "—",
+          qty: r.qty,
+          note: r.note,
+          createdByName: r.createdByName,
+          createdAt: r.createdAt.toISOString()
+        }))
+      };
+    }
+  }),
+  disburse: defineAction({
+    description: "Disburses materials for a GM-approved quotation line, guarding the remaining quantity and the catalog stock.",
+    request: import_zod.z.object({
+      token: tokenField,
+      quotationId: import_zod.z.number().int().positive(),
+      quotationItemId: import_zod.z.number().int().positive(),
+      qty: import_zod.z.number().positive()
+    }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "disbursement");
+      const quoteRows = await db.select().from(quotations).where(import_drizzle_orm.eq(quotations.id, args.quotationId));
+      const quotation = quoteRows[0];
+      if (!quotation)
+        throw new Error("عرض السعر غير موجود");
+      if (quotation.status !== "gm_approved") {
+        throw new Error("صرف المواد يكون بعد تعميد المدير العام وقبل الاعتماد المالي");
+      }
+      const itemRows = await db.select().from(quotationItems).where(import_drizzle_orm.eq(quotationItems.id, args.quotationItemId));
+      const line = itemRows[0];
+      if (!line || line.quotationId !== args.quotationId) {
+        throw new Error("بند المادة غير موجود في هذا العرض");
+      }
+      const disbRows = await db.select().from(disbursements).where(import_drizzle_orm.eq(disbursements.quotationItemId, args.quotationItemId));
+      const already = disbRows.reduce((s, d) => s + d.qty, 0);
+      if (already + args.qty > line.qty) {
+        throw new Error(`لا يمكن صرف أكثر من المتبقي للبند (${line.qty - already})`);
+      }
+      if (line.itemId) {
+        const catalogRows = await db.select().from(items).where(import_drizzle_orm.eq(items.id, line.itemId));
+        const catalog = catalogRows[0];
+        if (catalog) {
+          if (args.qty > catalog.stock) {
+            throw new Error(`رصيد الصنف في المخزون لا يكفي (المتاح ${catalog.stock})`);
+          }
+          await db.update(items).set({ stock: round2(catalog.stock - args.qty) }).where(import_drizzle_orm.eq(items.id, catalog.id));
+        }
+      }
+      await db.insert(disbursements).values({
+        quotationId: args.quotationId,
+        quotationItemId: args.quotationItemId,
+        qty: args.qty,
+        createdBy: caller.id,
+        createdByName: caller.fullName
+      });
+      const allLines = await db.select().from(quotationItems).where(import_drizzle_orm.eq(quotationItems.quotationId, args.quotationId));
+      const allDisb = await db.select().from(disbursements).where(import_drizzle_orm.eq(disbursements.quotationId, args.quotationId));
+      const complete = allLines.every((l) => {
+        const sum = allDisb.filter((d) => d.quotationItemId === l.id).reduce((s, d) => s + d.qty, 0) + (l.id === args.quotationItemId ? 0 : 0);
+        return sum >= l.qty;
+      });
+      if (complete) {
+        await notifyByPermission(db, "finance_approval", "اكتمل صرف المواد", `اكتمل صرف مواد عرض السعر ${quotation.serial} — جاهز للاعتماد المالي وتسجيل المديونية`, caller.id);
+      }
+      await audit(db, caller.id, caller.username, "disburse", `صرف ${args.qty} من «${line.name}» لعرض السعر ${quotation.serial}`);
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  createReturn: defineAction({
+    description: "Returns disbursed materials for a financially approved quotation; the value reduces the client's debt and restores stock.",
+    request: import_zod.z.object({
+      token: tokenField,
+      quotationId: import_zod.z.number().int().positive(),
+      quotationItemId: import_zod.z.number().int().positive(),
+      qty: import_zod.z.number().positive(),
+      note: import_zod.z.string().max(500).default("")
+    }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "returns");
+      const quoteRows = await db.select().from(quotations).where(import_drizzle_orm.eq(quotations.id, args.quotationId));
+      const quotation = quoteRows[0];
+      if (!quotation)
+        throw new Error("عرض السعر غير موجود");
+      if (quotation.status !== "financially_approved") {
+        throw new Error("مرتجع المواد يكون لعرض معتمد ماليًا فقط");
+      }
+      const itemRows = await db.select().from(quotationItems).where(import_drizzle_orm.eq(quotationItems.id, args.quotationItemId));
+      const line = itemRows[0];
+      if (!line || line.quotationId !== args.quotationId) {
+        throw new Error("بند المادة غير موجود في هذا العرض");
+      }
+      const disbRows = await db.select().from(disbursements).where(import_drizzle_orm.eq(disbursements.quotationItemId, args.quotationItemId));
+      const disbursed = disbRows.reduce((s, d) => s + d.qty, 0);
+      const returnRows = await db.select().from(materialReturns).where(import_drizzle_orm.eq(materialReturns.quotationItemId, args.quotationItemId));
+      const returned = returnRows.reduce((s, r) => s + r.qty, 0);
+      if (args.qty > disbursed - returned) {
+        throw new Error(`الكمية تتجاوز المنصرف غير المرتجع (${disbursed - returned})`);
+      }
+      const insertedReturn = await db.insert(materialReturns).values({
+        quotationId: args.quotationId,
+        quotationItemId: args.quotationItemId,
+        qty: args.qty,
+        note: args.note,
+        createdBy: caller.id,
+        createdByName: caller.fullName
+      }).returning({ id: materialReturns.id });
+      const returnRow = insertedReturn[0];
+      {
+        const revenue = round2(args.qty * line.unitPrice);
+        const total = round2(revenue * (1 + quotation.taxRate / 100));
+        const vat = round2(total - revenue);
+        await postJournal(db, {
+          dateStr: todayStrServer(),
+          description: `مرتجع مواد — ${line.name} — عرض السعر ${quotation.serial}`,
+          refType: "return",
+          refId: returnRow?.id ?? null,
+          createdBy: caller.id,
+          lines: [
+            { accountCode: "41101001", debit: revenue, credit: 0 },
+            { accountCode: "22106001", debit: vat, credit: 0 },
+            { accountCode: "12301", debit: 0, credit: total }
+          ]
+        });
+      }
+      if (line.itemId) {
+        const catalogRows = await db.select().from(items).where(import_drizzle_orm.eq(items.id, line.itemId));
+        const catalog = catalogRows[0];
+        if (catalog) {
+          await db.update(items).set({ stock: round2(catalog.stock + args.qty) }).where(import_drizzle_orm.eq(items.id, catalog.id));
+        }
+      }
+      await audit(db, caller.id, caller.username, "material_return", `مرتجع ${args.qty} من «${line.name}» لعرض السعر ${quotation.serial} — تُخفَّض مديونية العميل`);
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  listContracts: defineAction({
+    description: "Lists contracts with their quotation, project and client.",
+    request: import_zod.z.object({ token: tokenField }),
+    response: import_zod.z.object({
+      contracts: import_zod.z.array(import_zod.z.object({
+        id: import_zod.z.number(),
+        serial: import_zod.z.string(),
+        quotationId: import_zod.z.number().nullable(),
+        quotationSerial: import_zod.z.string(),
+        projectSerial: import_zod.z.string(),
+        clientName: import_zod.z.string(),
+        type: import_zod.z.string(),
+        title: import_zod.z.string(),
+        status: import_zod.z.string(),
+        autoCreated: import_zod.z.boolean(),
+        createdAt: import_zod.z.string()
+      }))
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "contracts");
+      const contractRows = await db.select().from(contracts).orderBy(import_drizzle_orm.desc(contracts.id));
+      const quoteRows = await db.select().from(quotations);
+      const projectRows = await db.select().from(projects);
+      const clientRows = await db.select().from(clients);
+      const quoteById = new Map(quoteRows.map((q) => [q.id, q]));
+      const projectById = new Map(projectRows.map((p) => [p.id, p]));
+      const clientById = new Map(clientRows.map((c) => [c.id, c]));
+      return {
+        contracts: contractRows.map((c) => {
+          const quote = c.quotationId ? quoteById.get(c.quotationId) : undefined;
+          const project = (c.projectId ? projectById.get(c.projectId) : undefined) ?? (quote ? projectById.get(quote.projectId) : undefined);
+          const client = project ? clientById.get(project.clientId) : undefined;
+          return {
+            id: c.id,
+            serial: c.serial,
+            quotationId: c.quotationId,
+            quotationSerial: quote?.serial ?? "",
+            projectSerial: project?.serial ?? "",
+            clientName: client?.name ?? "—",
+            type: c.type,
+            title: c.title,
+            status: c.status,
+            autoCreated: c.autoCreated,
+            createdAt: c.createdAt.toISOString()
+          };
+        })
+      };
+    }
+  }),
+  createContract: defineAction({
+    description: "Prepares a contract for a GM-approved quotation.",
+    request: import_zod.z.object({
+      token: tokenField,
+      quotationId: import_zod.z.number().int().positive(),
+      type: import_zod.z.string().trim().min(1).max(80),
+      title: import_zod.z.string().trim().min(1).max(300)
+    }),
+    response: import_zod.z.object({ id: import_zod.z.number(), serial: import_zod.z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "contracts");
+      const quoteRows = await db.select().from(quotations).where(import_drizzle_orm.eq(quotations.id, args.quotationId));
+      const quotation = quoteRows[0];
+      if (!quotation)
+        throw new Error("عرض السعر غير موجود");
+      if (quotation.status !== "gm_approved" && quotation.status !== "financially_approved") {
+        throw new Error("تجهيز العقود يكون للعروض المعمّدة فقط");
+      }
+      const serial = await nextSerial(db, "C", "C", async (s) => {
+        const used = await db.select().from(contracts).where(import_drizzle_orm.eq(contracts.serial, s));
+        return !!used[0];
+      });
+      const inserted = await db.insert(contracts).values({
+        serial,
+        quotationId: args.quotationId,
+        projectId: quotation.projectId,
+        type: args.type,
+        title: args.title,
+        status: "prepared",
+        autoCreated: false
+      }).returning({ id: contracts.id });
+      const row = inserted[0];
+      if (!row)
+        throw new Error("تعذّر إنشاء العقد");
+      await audit(db, caller.id, caller.username, "create_contract", `عقد جديد ${serial} لعرض السعر ${quotation.serial}`);
+      ctx.invalidateQueries();
+      return { id: row.id, serial };
+    }
+  }),
+  updateContractStatus: defineAction({
+    description: "Updates a contract's status (prepared / signed / cancelled).",
+    request: import_zod.z.object({
+      token: tokenField,
+      id: import_zod.z.number().int().positive(),
+      status: import_zod.z.enum(["prepared", "signed", "cancelled"])
+    }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "contracts");
+      await db.update(contracts).set({ status: args.status }).where(import_drizzle_orm.eq(contracts.id, args.id));
+      await audit(db, caller.id, caller.username, "update_contract", `تحديث حالة عقد رقم ${args.id} إلى ${args.status}`);
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  approveFinancial: defineAction({
+    description: "Financially approves a quotation once all its materials are fully disbursed; the net total becomes a debt on the client.",
+    request: import_zod.z.object({ token: tokenField, quotationId: import_zod.z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "finance_approval");
+      const quoteRows = await db.select().from(quotations).where(import_drizzle_orm.eq(quotations.id, args.quotationId));
+      const quotation = quoteRows[0];
+      if (!quotation)
+        throw new Error("عرض السعر غير موجود");
+      if (quotation.status !== "gm_approved") {
+        throw new Error("الاعتماد المالي يكون بعد تعميد المدير العام");
+      }
+      const lines = await db.select().from(quotationItems).where(import_drizzle_orm.eq(quotationItems.quotationId, args.quotationId));
+      const disbRows = await db.select().from(disbursements).where(import_drizzle_orm.eq(disbursements.quotationId, args.quotationId));
+      const incomplete = lines.some((l) => {
+        const sum = disbRows.filter((d) => d.quotationItemId === l.id).reduce((s, d) => s + d.qty, 0);
+        return sum < l.qty;
+      });
+      if (incomplete) {
+        throw new Error("لا اعتماد مالي قبل اكتمال صرف جميع المواد");
+      }
+      await db.update(quotations).set({ status: "financially_approved", updatedAt: new Date }).where(import_drizzle_orm.eq(quotations.id, args.quotationId));
+      const projectRows = await db.select().from(projects).where(import_drizzle_orm.eq(projects.id, quotation.projectId));
+      const project = projectRows[0];
+      let invoiceSerial = "";
+      const existingInvoice = await db.select().from(invoices).where(import_drizzle_orm.eq(invoices.quotationId, args.quotationId));
+      if (!existingInvoice[0] && project) {
+        invoiceSerial = await nextSerial(db, "INV", "INV", async (s) => {
+          const used = await db.select().from(invoices).where(import_drizzle_orm.eq(invoices.serial, s));
+          return !!used[0];
+        });
+        const insertedInvoice = await db.insert(invoices).values({
+          serial: invoiceSerial,
+          quotationId: args.quotationId,
+          projectId: quotation.projectId,
+          clientId: project.clientId,
+          subtotal: quotation.subtotal,
+          maintenanceAmount: quotation.maintenanceAmount,
+          taxRate: quotation.taxRate,
+          taxAmount: quotation.taxAmount,
+          total: quotation.total,
+          createdBy: caller.id
+        }).returning({ id: invoices.id });
+        const invoiceRow = insertedInvoice[0];
+        if (invoiceRow) {
+          const netRevenue = round2(quotation.subtotal);
+          const maintenanceRevenue = round2(quotation.maintenanceAmount);
+          await postJournal(db, {
+            dateStr: todayStrServer(),
+            description: `فاتورة ${invoiceSerial} — عرض السعر ${quotation.serial} ${quotation.revision}`,
+            refType: "invoice",
+            refId: invoiceRow.id,
+            createdBy: caller.id,
+            lines: [
+              { accountCode: "12301", debit: quotation.total, credit: 0 },
+              { accountCode: "41101001", debit: 0, credit: netRevenue },
+              { accountCode: "41201", debit: 0, credit: maintenanceRevenue },
+              { accountCode: "22106001", debit: 0, credit: quotation.taxAmount }
+            ]
+          });
+        }
+      }
+      await audit(db, caller.id, caller.username, "financial_approval", `اعتماد مالي لعرض السعر ${quotation.serial} — سُجّلت مديونية ${quotation.total} على العميل${invoiceSerial ? ` — صدرت الفاتورة ${invoiceSerial} ورُحّلت محاسبيًا` : ""}`);
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  recordPayment: defineAction({
+    description: "Records a client payment (advance or settlement) reducing the client's debt; a settlement may be linked to an invoice and is posted to the ledger (Dr bank/cash, Cr customers).",
+    request: import_zod.z.object({
+      token: tokenField,
+      clientId: import_zod.z.number().int().positive(),
+      quotationId: import_zod.z.number().int().positive().nullable().default(null),
+      invoiceId: import_zod.z.number().int().positive().nullable().default(null),
+      amount: import_zod.z.number().positive(),
+      kind: import_zod.z.enum(["advance", "settlement"]).default("settlement"),
+      account: import_zod.z.enum(["bank", "cash"]).default("bank"),
+      note: import_zod.z.string().max(500).default("")
+    }),
+    response: import_zod.z.object({ id: import_zod.z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["finance_approval", "accounts"]);
+      const clientRows = await db.select().from(clients).where(import_drizzle_orm.eq(clients.id, args.clientId));
+      if (!clientRows[0])
+        throw new Error("العميل غير موجود");
+      let invoice;
+      if (args.invoiceId) {
+        const invRows = await db.select().from(invoices).where(import_drizzle_orm.eq(invoices.id, args.invoiceId));
+        invoice = invRows[0];
+        if (!invoice)
+          throw new Error("الفاتورة غير موجودة");
+        if (invoice.clientId !== args.clientId) {
+          throw new Error("الفاتورة لا تخص هذا العميل");
+        }
+      } else if (args.quotationId) {
+        const invRows = await db.select().from(invoices).where(import_drizzle_orm.eq(invoices.quotationId, args.quotationId));
+        invoice = invRows[0];
+      }
+      if (args.kind === "settlement" && invoice) {
+        const linked = await db.select().from(payments).where(import_drizzle_orm.eq(payments.invoiceId, invoice.id));
+        const paidSoFar = linked.reduce((s, p) => s + p.amount, 0);
+        if (round2(paidSoFar + args.amount) > round2(invoice.total)) {
+          throw new Error(`المبلغ يتجاوز المتبقي على الفاتورة ${invoice.serial} (${round2(invoice.total - paidSoFar)})`);
+        }
+      }
+      const inserted = await db.insert(payments).values({
+        clientId: args.clientId,
+        quotationId: args.quotationId,
+        invoiceId: invoice?.id ?? null,
+        amount: args.amount,
+        kind: args.kind,
+        note: args.note,
+        createdBy: caller.id,
+        createdByName: caller.fullName
+      }).returning({ id: payments.id });
+      const row = inserted[0];
+      if (!row)
+        throw new Error("تعذّر تسجيل الدفعة");
+      if (args.kind === "settlement") {
+        await postJournal(db, {
+          dateStr: todayStrServer(),
+          description: invoice ? `سند قبض — سداد فاتورة ${invoice.serial} — ${clientRows[0].name}` : `سند قبض — سداد — ${clientRows[0].name}`,
+          refType: "payment",
+          refId: row.id,
+          createdBy: caller.id,
+          lines: [
+            {
+              accountCode: args.account === "cash" ? "12101001" : "12201001",
+              debit: args.amount,
+              credit: 0
+            },
+            { accountCode: "12301", debit: 0, credit: args.amount }
+          ]
+        });
+      }
+      await audit(db, caller.id, caller.username, "record_payment", `دفعة ${args.kind === "advance" ? "مقدمة" : "سداد"} ${args.amount} من العميل ${clientRows[0].name}${invoice ? ` — فاتورة ${invoice.serial}` : ""}`);
+      ctx.invalidateQueries();
+      return { id: row.id };
+    }
+  }),
+  listPayments: defineAction({
+    description: "Lists recorded client payments, optionally for one client.",
+    request: import_zod.z.object({
+      token: tokenField,
+      clientId: import_zod.z.number().int().positive().optional()
+    }),
+    response: import_zod.z.object({
+      payments: import_zod.z.array(import_zod.z.object({
+        id: import_zod.z.number(),
+        clientId: import_zod.z.number(),
+        clientName: import_zod.z.string(),
+        quotationId: import_zod.z.number().nullable(),
+        quotationSerial: import_zod.z.string(),
+        invoiceId: import_zod.z.number().nullable(),
+        invoiceSerial: import_zod.z.string(),
+        amount: import_zod.z.number(),
+        kind: import_zod.z.string(),
+        note: import_zod.z.string(),
+        createdByName: import_zod.z.string(),
+        createdAt: import_zod.z.string()
+      }))
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["finance_approval", "accounts", "reports"]);
+      const rows = await db.select().from(payments).orderBy(import_drizzle_orm.desc(payments.id));
+      const clientRows = await db.select().from(clients);
+      const quoteRows = await db.select().from(quotations);
+      const invoiceRows = await db.select().from(invoices);
+      const clientById = new Map(clientRows.map((c) => [c.id, c]));
+      const quoteById = new Map(quoteRows.map((q) => [q.id, q]));
+      const invoiceById = new Map(invoiceRows.map((i) => [i.id, i]));
+      return {
+        payments: rows.filter((p) => !args.clientId || p.clientId === args.clientId).map((p) => ({
+          id: p.id,
+          clientId: p.clientId,
+          clientName: clientById.get(p.clientId)?.name ?? "—",
+          quotationId: p.quotationId,
+          quotationSerial: p.quotationId ? quoteById.get(p.quotationId)?.serial ?? "" : "",
+          invoiceId: p.invoiceId,
+          invoiceSerial: p.invoiceId ? invoiceById.get(p.invoiceId)?.serial ?? "" : "",
+          amount: p.amount,
+          kind: p.kind,
+          note: p.note,
+          createdByName: p.createdByName,
+          createdAt: p.createdAt.toISOString()
+        }))
+      };
+    }
+  }),
+  deletePayment: defineAction({
+    description: "Deletes a payment recorded in error; its ledger journal is reversed so the trial balance stays balanced.",
+    request: import_zod.z.object({ token: tokenField, id: import_zod.z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["finance_approval", "accounts"]);
+      const rows = await db.select().from(payments).where(import_drizzle_orm.eq(payments.id, args.id));
+      const payment = rows[0];
+      if (payment && payment.kind === "settlement") {
+        const original = await db.select().from(journalEntries).where(import_drizzle_orm.and(import_drizzle_orm.eq(journalEntries.refType, "payment"), import_drizzle_orm.eq(journalEntries.refId, payment.id)));
+        for (const line of original) {
+          await db.insert(journalEntries).values({
+            entryDate: todayStrServer(),
+            description: `عكس قيد — حذف دفعة رقم ${payment.id}`,
+            accountCode: line.accountCode,
+            accountName: line.accountName,
+            debit: line.credit,
+            credit: line.debit,
+            refType: "payment_reversal",
+            refId: payment.id,
+            createdBy: caller.id
+          });
+        }
+      }
+      await db.delete(payments).where(import_drizzle_orm.eq(payments.id, args.id));
+      await audit(db, caller.id, caller.username, "delete_payment", `حذف دفعة رقم ${args.id}${payment?.kind === "settlement" ? " — عُكس قيدها المحاسبي" : ""}`);
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  getAccountsSummary: defineAction({
+    description: "Financial dashboard: bank/cash balances, income, expenses, net, monthly performance, expense distribution, recent entries and total client debts.",
+    request: import_zod.z.object({ token: tokenField }),
+    response: import_zod.z.object({
+      bankBalance: import_zod.z.number(),
+      cashBalance: import_zod.z.number(),
+      totalIncome: import_zod.z.number(),
+      totalExpense: import_zod.z.number(),
+      netProfit: import_zod.z.number(),
+      collections: import_zod.z.number(),
+      totalDebts: import_zod.z.number(),
+      monthly: import_zod.z.array(import_zod.z.object({ month: import_zod.z.string(), income: import_zod.z.number(), expense: import_zod.z.number() })),
+      expenseBreakdown: import_zod.z.array(import_zod.z.object({ name: import_zod.z.string(), value: import_zod.z.number() })),
+      recent: import_zod.z.array(import_zod.z.object({
+        id: import_zod.z.number(),
+        kind: import_zod.z.string(),
+        account: import_zod.z.string(),
+        amount: import_zod.z.number(),
+        description: import_zod.z.string(),
+        entryDate: import_zod.z.string()
+      }))
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "accounts");
+      const settingsRows = await db.select().from(settings).where(import_drizzle_orm.eq(settings.id, 1));
+      const s = settingsRows[0];
+      const entries = await db.select().from(financeEntries);
+      const paymentRows = await db.select().from(payments);
+      const sum = (list, kind, account) => round2(list.filter((e) => e.kind === kind && (!account || e.account === account)).reduce((t, e) => t + e.amount, 0));
+      const collections = round2(paymentRows.reduce((t, p) => t + p.amount, 0));
+      const bankBalance = round2((s?.openingBank ?? 0) + sum(entries, "income", "bank") - sum(entries, "expense", "bank"));
+      const cashBalance = round2((s?.openingCash ?? 0) + sum(entries, "income", "cash") - sum(entries, "expense", "cash") + collections);
+      const totalIncome = round2(sum(entries, "income") + collections);
+      const totalExpense = sum(entries, "expense");
+      const monthlyMap = new Map;
+      const now = new Date;
+      for (let i = 5;i >= 0; i--) {
+        const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+        const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+        monthlyMap.set(key, { income: 0, expense: 0 });
+      }
+      for (const e of entries) {
+        const key = e.entryDate.slice(0, 7);
+        const bucket = monthlyMap.get(key);
+        if (!bucket)
+          continue;
+        if (e.kind === "income")
+          bucket.income += e.amount;
+        else
+          bucket.expense += e.amount;
+      }
+      for (const p of paymentRows) {
+        const key = p.createdAt.toISOString().slice(0, 7);
+        const bucket = monthlyMap.get(key);
+        if (bucket)
+          bucket.income += p.amount;
+      }
+      const byDesc = new Map;
+      for (const e of entries.filter((x) => x.kind === "expense")) {
+        const key = e.description.trim() || "مصروفات أخرى";
+        byDesc.set(key, (byDesc.get(key) ?? 0) + e.amount);
+      }
+      const clientRows = await db.select().from(clients);
+      const projectRows = await db.select().from(projects);
+      const quoteRows = await db.select().from(quotations).where(import_drizzle_orm.eq(quotations.status, "financially_approved"));
+      const returnRows = await db.select().from(materialReturns);
+      const quoteItemRows = await db.select().from(quotationItems);
+      const projectClient = new Map(projectRows.map((p) => [p.id, p.clientId]));
+      const itemById = new Map(quoteItemRows.map((i) => [i.id, i]));
+      const quoteById = new Map(quoteRows.map((q) => [q.id, q]));
+      let totalDebts = 0;
+      for (const c of clientRows)
+        totalDebts += c.openingBalance;
+      for (const q of quoteRows)
+        totalDebts += q.total;
+      for (const r of returnRows) {
+        const item = itemById.get(r.quotationItemId);
+        const quote = quoteById.get(r.quotationId);
+        if (item && quote) {
+          totalDebts -= r.qty * item.unitPrice * (1 + quote.taxRate / 100);
+        }
+      }
+      totalDebts = round2(totalDebts - collections);
+      const recent = [...entries].sort((a, b) => b.id - a.id).slice(0, 8).map((e) => ({
+        id: e.id,
+        kind: e.kind,
+        account: e.account,
+        amount: e.amount,
+        description: e.description,
+        entryDate: e.entryDate
+      }));
+      return {
+        bankBalance,
+        cashBalance,
+        totalIncome,
+        totalExpense,
+        netProfit: round2(totalIncome - totalExpense),
+        collections,
+        totalDebts,
+        monthly: [...monthlyMap.entries()].map(([month, v]) => ({
+          month,
+          income: round2(v.income),
+          expense: round2(v.expense)
+        })),
+        expenseBreakdown: [...byDesc.entries()].map(([name, value]) => ({ name, value: round2(value) })).sort((a, b) => b.value - a.value).slice(0, 6),
+        recent
+      };
+    }
+  }),
+  listInvoices: defineAction({
+    description: "Lists official invoices (INV-0001…) issued at financial approval, with paid/remaining amounts and payment status.",
+    request: import_zod.z.object({ token: tokenField }),
+    response: import_zod.z.object({
+      invoices: import_zod.z.array(import_zod.z.object({
+        id: import_zod.z.number(),
+        serial: import_zod.z.string(),
+        quotationId: import_zod.z.number(),
+        quotationSerial: import_zod.z.string(),
+        revision: import_zod.z.string(),
+        projectSerial: import_zod.z.string(),
+        projectType: import_zod.z.string(),
+        clientId: import_zod.z.number(),
+        clientName: import_zod.z.string(),
+        clientPhone: import_zod.z.string(),
+        subtotal: import_zod.z.number(),
+        maintenanceAmount: import_zod.z.number(),
+        taxRate: import_zod.z.number(),
+        taxAmount: import_zod.z.number(),
+        total: import_zod.z.number(),
+        paid: import_zod.z.number(),
+        remaining: import_zod.z.number(),
+        status: import_zod.z.string(),
+        createdAt: import_zod.z.string(),
+        items: import_zod.z.array(import_zod.z.object({
+          id: import_zod.z.number(),
+          name: import_zod.z.string(),
+          unit: import_zod.z.string(),
+          qty: import_zod.z.number(),
+          unitPrice: import_zod.z.number()
+        }))
+      }))
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["finance_approval", "accounts", "reports"]);
+      const invoiceRows = await db.select().from(invoices).orderBy(import_drizzle_orm.desc(invoices.id));
+      const quoteRows = await db.select().from(quotations);
+      const projectRows = await db.select().from(projects);
+      const clientRows = await db.select().from(clients);
+      const itemRows = await db.select().from(quotationItems);
+      const paymentRows = await db.select().from(payments);
+      const quoteById = new Map(quoteRows.map((q) => [q.id, q]));
+      const projectById = new Map(projectRows.map((p) => [p.id, p]));
+      const clientById = new Map(clientRows.map((c) => [c.id, c]));
+      return {
+        invoices: invoiceRows.map((inv) => {
+          const quote = quoteById.get(inv.quotationId);
+          const project = projectById.get(inv.projectId);
+          const client = clientById.get(inv.clientId);
+          const paid = round2(paymentRows.filter((p) => p.invoiceId === inv.id).reduce((s, p) => s + p.amount, 0));
+          const remaining = round2(inv.total - paid);
+          return {
+            id: inv.id,
+            serial: inv.serial,
+            quotationId: inv.quotationId,
+            quotationSerial: quote?.serial ?? "",
+            revision: quote?.revision ?? "R1",
+            projectSerial: project?.serial ?? "",
+            projectType: project?.type ?? "",
+            clientId: inv.clientId,
+            clientName: client?.name ?? "—",
+            clientPhone: client?.phone ?? "",
+            subtotal: inv.subtotal,
+            maintenanceAmount: inv.maintenanceAmount,
+            taxRate: inv.taxRate,
+            taxAmount: inv.taxAmount,
+            total: inv.total,
+            paid,
+            remaining,
+            status: remaining <= 0 ? "paid" : paid > 0 ? "partial" : "unpaid",
+            createdAt: inv.createdAt.toISOString(),
+            items: itemRows.filter((i) => i.quotationId === inv.quotationId).map((i) => ({
+              id: i.id,
+              name: i.name,
+              unit: i.unit,
+              qty: i.qty,
+              unitPrice: i.unitPrice
+            }))
+          };
+        })
+      };
+    }
+  }),
+  getLedger: defineAction({
+    description: "Chart of accounts with per-account debit/credit totals (ledger trial balance, balanced when total debit = total credit) plus the latest journal entries.",
+    request: import_zod.z.object({ token: tokenField }),
+    response: import_zod.z.object({
+      accounts: import_zod.z.array(import_zod.z.object({
+        code: import_zod.z.string(),
+        name: import_zod.z.string(),
+        type: import_zod.z.string(),
+        debit: import_zod.z.number(),
+        credit: import_zod.z.number(),
+        balance: import_zod.z.number()
+      })),
+      totalDebit: import_zod.z.number(),
+      totalCredit: import_zod.z.number(),
+      balanced: import_zod.z.boolean(),
+      journal: import_zod.z.array(import_zod.z.object({
+        id: import_zod.z.number(),
+        entryDate: import_zod.z.string(),
+        description: import_zod.z.string(),
+        accountCode: import_zod.z.string(),
+        accountName: import_zod.z.string(),
+        debit: import_zod.z.number(),
+        credit: import_zod.z.number(),
+        refType: import_zod.z.string()
+      }))
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "accounts");
+      await ensureAccounts(db);
+      const accountRows = await db.select().from(accounts).orderBy(import_drizzle_orm.asc(accounts.code));
+      const journalRows = await db.select().from(journalEntries).orderBy(import_drizzle_orm.desc(journalEntries.id));
+      const accounts2 = accountRows.map((a) => {
+        const lines = journalRows.filter((j) => j.accountCode === a.code);
+        const debit = round2(lines.reduce((s, j) => s + j.debit, 0));
+        const credit = round2(lines.reduce((s, j) => s + j.credit, 0));
+        return {
+          code: a.code,
+          name: a.name,
+          type: a.type,
+          debit,
+          credit,
+          balance: round2(debit - credit)
+        };
+      });
+      const totalDebit = round2(journalRows.reduce((s, j) => s + j.debit, 0));
+      const totalCredit = round2(journalRows.reduce((s, j) => s + j.credit, 0));
+      return {
+        accounts: accounts2,
+        totalDebit,
+        totalCredit,
+        balanced: totalDebit === totalCredit,
+        journal: journalRows.slice(0, 200).map((j) => ({
+          id: j.id,
+          entryDate: j.entryDate,
+          description: j.description,
+          accountCode: j.accountCode,
+          accountName: j.accountName,
+          debit: j.debit,
+          credit: j.credit,
+          refType: j.refType
+        }))
+      };
+    }
+  }),
+  createJournalEntry: defineAction({
+    description: "Posts a manual balanced journal entry (one debit account, one credit account, equal amount).",
+    request: import_zod.z.object({
+      token: tokenField,
+      debitCode: import_zod.z.string().trim().min(1).max(20),
+      creditCode: import_zod.z.string().trim().min(1).max(20),
+      amount: import_zod.z.number().positive(),
+      description: import_zod.z.string().trim().min(1).max(300),
+      entryDate: import_zod.z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional()
+    }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "accounts");
+      if (args.debitCode === args.creditCode) {
+        throw new Error("حساب المدين والدائن لا يمكن أن يكونا الحساب نفسه");
+      }
+      await ensureAccounts(db);
+      const accountRows = await db.select().from(accounts);
+      const codes = new Set(accountRows.map((a) => a.code));
+      if (!codes.has(args.debitCode) || !codes.has(args.creditCode)) {
+        throw new Error("أحد الحسابين غير موجود في دليل الحسابات");
+      }
+      await postJournal(db, {
+        dateStr: args.entryDate ?? todayStrServer(),
+        description: args.description,
+        refType: "manual",
+        refId: null,
+        createdBy: caller.id,
+        lines: [
+          { accountCode: args.debitCode, debit: args.amount, credit: 0 },
+          { accountCode: args.creditCode, debit: 0, credit: args.amount }
+        ]
+      });
+      await audit(db, caller.id, caller.username, "create_journal", `قيد يومية يدوي: مدين ${args.debitCode} / دائن ${args.creditCode} بمبلغ ${args.amount} — ${args.description}`);
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  listFinanceEntries: defineAction({
+    description: "Lists manual income/expense entries.",
+    request: import_zod.z.object({ token: tokenField }),
+    response: import_zod.z.object({
+      entries: import_zod.z.array(import_zod.z.object({
+        id: import_zod.z.number(),
+        kind: import_zod.z.string(),
+        account: import_zod.z.string(),
+        amount: import_zod.z.number(),
+        description: import_zod.z.string(),
+        entryDate: import_zod.z.string(),
+        createdAt: import_zod.z.string()
+      }))
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "accounts");
+      const rows = await db.select().from(financeEntries).orderBy(import_drizzle_orm.desc(financeEntries.id));
+      return {
+        entries: rows.map((e) => ({
+          id: e.id,
+          kind: e.kind,
+          account: e.account,
+          amount: e.amount,
+          description: e.description,
+          entryDate: e.entryDate,
+          createdAt: e.createdAt.toISOString()
+        }))
+      };
+    }
+  }),
+  createFinanceEntry: defineAction({
+    description: "Records a manual income or expense entry on the bank or cash account.",
+    request: import_zod.z.object({
+      token: tokenField,
+      kind: import_zod.z.enum(["income", "expense"]),
+      account: import_zod.z.enum(["bank", "cash"]),
+      amount: import_zod.z.number().positive(),
+      description: import_zod.z.string().trim().min(1).max(300),
+      entryDate: import_zod.z.string().regex(/^\d{4}-\d{2}-\d{2}$/)
+    }),
+    response: import_zod.z.object({ id: import_zod.z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "accounts");
+      const inserted = await db.insert(financeEntries).values({
+        kind: args.kind,
+        account: args.account,
+        amount: args.amount,
+        description: args.description,
+        entryDate: args.entryDate,
+        createdBy: caller.id
+      }).returning({ id: financeEntries.id });
+      const row = inserted[0];
+      if (!row)
+        throw new Error("تعذّر تسجيل الحركة");
+      await audit(db, caller.id, caller.username, args.kind === "income" ? "create_income" : "create_expense", `${args.kind === "income" ? "إيراد" : "مصروف"} ${args.amount} — ${args.description}`);
+      ctx.invalidateQueries();
+      return { id: row.id };
+    }
+  }),
+  deleteFinanceEntry: defineAction({
+    description: "Deletes a manual finance entry recorded in error.",
+    request: import_zod.z.object({ token: tokenField, id: import_zod.z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "accounts");
+      await db.delete(financeEntries).where(import_drizzle_orm.eq(financeEntries.id, args.id));
+      await audit(db, caller.id, caller.username, "delete_finance_entry", `حذف حركة مالية رقم ${args.id}`);
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  getTrialBalance: defineAction({
+    description: "Customer trial balance: per-client opening balance, approved debts, material returns, payments and closing balance, with totals.",
+    request: import_zod.z.object({ token: tokenField }),
+    response: import_zod.z.object({
+      rows: import_zod.z.array(import_zod.z.object({
+        clientId: import_zod.z.number(),
+        clientName: import_zod.z.string(),
+        opening: import_zod.z.number(),
+        debts: import_zod.z.number(),
+        returns: import_zod.z.number(),
+        payments: import_zod.z.number(),
+        balance: import_zod.z.number()
+      })),
+      totals: import_zod.z.object({
+        opening: import_zod.z.number(),
+        debts: import_zod.z.number(),
+        returns: import_zod.z.number(),
+        payments: import_zod.z.number(),
+        balance: import_zod.z.number()
+      })
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "reports");
+      const clientRows = await db.select().from(clients).orderBy(import_drizzle_orm.asc(clients.name));
+      const projectRows = await db.select().from(projects);
+      const quoteRows = await db.select().from(quotations).where(import_drizzle_orm.eq(quotations.status, "financially_approved"));
+      const itemRows = await db.select().from(quotationItems);
+      const returnRows = await db.select().from(materialReturns);
+      const paymentRows = await db.select().from(payments);
+      const projectClient = new Map(projectRows.map((p) => [p.id, p.clientId]));
+      const itemById = new Map(itemRows.map((i) => [i.id, i]));
+      const quoteById = new Map(quoteRows.map((q) => [q.id, q]));
+      const rows = clientRows.map((c) => {
+        const debts = round2(quoteRows.filter((q) => projectClient.get(q.projectId) === c.id).reduce((s, q) => s + q.total, 0));
+        const returns = round2(returnRows.filter((r) => {
+          const q = quoteById.get(r.quotationId);
+          return q && projectClient.get(q.projectId) === c.id;
+        }).reduce((s, r) => {
+          const item = itemById.get(r.quotationItemId);
+          const q = quoteById.get(r.quotationId);
+          if (!item || !q)
+            return s;
+          return s + r.qty * item.unitPrice * (1 + q.taxRate / 100);
+        }, 0));
+        const payments2 = round2(paymentRows.filter((p) => p.clientId === c.id).reduce((s, p) => s + p.amount, 0));
+        const opening = round2(c.openingBalance);
+        return {
+          clientId: c.id,
+          clientName: c.name,
+          opening,
+          debts,
+          returns,
+          payments: payments2,
+          balance: round2(opening + debts - returns - payments2)
+        };
+      });
+      const totals = rows.reduce((t, r) => ({
+        opening: round2(t.opening + r.opening),
+        debts: round2(t.debts + r.debts),
+        returns: round2(t.returns + r.returns),
+        payments: round2(t.payments + r.payments),
+        balance: round2(t.balance + r.balance)
+      }), { opening: 0, debts: 0, returns: 0, payments: 0, balance: 0 });
+      return { rows, totals };
+    }
+  }),
+  getClientStatement: defineAction({
+    description: "Analytical statement for one client: opening balance, approved quotations, returns and payments with a running balance.",
+    request: import_zod.z.object({ token: tokenField, clientId: import_zod.z.number().int().positive() }),
+    response: import_zod.z.object({
+      client: import_zod.z.object({
+        id: import_zod.z.number(),
+        name: import_zod.z.string(),
+        phone: import_zod.z.string(),
+        openingBalance: import_zod.z.number()
+      }),
+      lines: import_zod.z.array(import_zod.z.object({
+        date: import_zod.z.string(),
+        description: import_zod.z.string(),
+        debit: import_zod.z.number(),
+        credit: import_zod.z.number(),
+        balance: import_zod.z.number()
+      })),
+      totalDebit: import_zod.z.number(),
+      totalCredit: import_zod.z.number(),
+      closingBalance: import_zod.z.number()
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "reports");
+      const clientRows = await db.select().from(clients).where(import_drizzle_orm.eq(clients.id, args.clientId));
+      const client = clientRows[0];
+      if (!client)
+        throw new Error("العميل غير موجود");
+      const projectRows = await db.select().from(projects).where(import_drizzle_orm.eq(projects.clientId, args.clientId));
+      const projectIds = new Set(projectRows.map((p) => p.id));
+      const quoteRows = (await db.select().from(quotations).where(import_drizzle_orm.eq(quotations.status, "financially_approved"))).filter((q) => projectIds.has(q.projectId));
+      const quoteById = new Map(quoteRows.map((q) => [q.id, q]));
+      const itemRows = await db.select().from(quotationItems);
+      const itemById = new Map(itemRows.map((i) => [i.id, i]));
+      const returnRows = (await db.select().from(materialReturns)).filter((r) => quoteById.has(r.quotationId));
+      const paymentRows = await db.select().from(payments).where(import_drizzle_orm.eq(payments.clientId, args.clientId));
+      const raw = [];
+      raw.push({
+        date: client.createdAt.toISOString(),
+        description: "رصيد افتتاحي",
+        debit: Math.max(client.openingBalance, 0),
+        credit: Math.max(-client.openingBalance, 0),
+        balance: 0,
+        sortKey: client.createdAt.getTime()
+      });
+      for (const q of quoteRows) {
+        raw.push({
+          date: q.updatedAt.toISOString(),
+          description: `عرض سعر معتمد ماليًا ${q.serial}`,
+          debit: q.total,
+          credit: 0,
+          balance: 0,
+          sortKey: q.updatedAt.getTime()
+        });
+      }
+      for (const r of returnRows) {
+        const item = itemById.get(r.quotationItemId);
+        const q = quoteById.get(r.quotationId);
+        if (!item || !q)
+          continue;
+        raw.push({
+          date: r.createdAt.toISOString(),
+          description: `مرتجع مواد — ${item.name} (${q.serial})`,
+          debit: 0,
+          credit: round2(r.qty * item.unitPrice * (1 + q.taxRate / 100)),
+          balance: 0,
+          sortKey: r.createdAt.getTime()
+        });
+      }
+      for (const p of paymentRows) {
+        raw.push({
+          date: p.createdAt.toISOString(),
+          description: p.kind === "advance" ? "دفعة مقدمة" : "سداد",
+          debit: 0,
+          credit: p.amount,
+          balance: 0,
+          sortKey: p.createdAt.getTime()
+        });
+      }
+      raw.sort((a, b) => a.sortKey - b.sortKey);
+      let running = 0;
+      let totalDebit = 0;
+      let totalCredit = 0;
+      const lines = raw.map((l) => {
+        running = round2(running + l.debit - l.credit);
+        totalDebit = round2(totalDebit + l.debit);
+        totalCredit = round2(totalCredit + l.credit);
+        return {
+          date: l.date,
+          description: l.description,
+          debit: l.debit,
+          credit: l.credit,
+          balance: running
+        };
+      });
+      return {
+        client: {
+          id: client.id,
+          name: client.name,
+          phone: client.phone,
+          openingBalance: client.openingBalance
+        },
+        lines,
+        totalDebit,
+        totalCredit,
+        closingBalance: running
+      };
+    }
+  }),
+  listEmployees: defineAction({
+    description: "Lists employees and their leaves.",
+    request: import_zod.z.object({ token: tokenField }),
+    response: import_zod.z.object({
+      employees: import_zod.z.array(import_zod.z.object({
+        id: import_zod.z.number(),
+        name: import_zod.z.string(),
+        job: import_zod.z.string(),
+        phone: import_zod.z.string(),
+        leaves: import_zod.z.array(import_zod.z.object({
+          id: import_zod.z.number(),
+          fromDate: import_zod.z.string(),
+          toDate: import_zod.z.string(),
+          type: import_zod.z.string(),
+          note: import_zod.z.string()
+        }))
+      }))
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "hr");
+      const employeeRows = await db.select().from(employees).orderBy(import_drizzle_orm.asc(employees.name));
+      const leaveRows = await db.select().from(leaves);
+      return {
+        employees: employeeRows.map((e) => ({
+          id: e.id,
+          name: e.name,
+          job: e.job,
+          phone: e.phone,
+          leaves: leaveRows.filter((l) => l.employeeId === e.id).map((l) => ({
+            id: l.id,
+            fromDate: l.fromDate,
+            toDate: l.toDate,
+            type: l.type,
+            note: l.note
+          }))
+        }))
+      };
+    }
+  }),
+  createEmployee: defineAction({
+    description: "Adds an employee record.",
+    request: import_zod.z.object({
+      token: tokenField,
+      name: import_zod.z.string().trim().min(1).max(160),
+      job: import_zod.z.string().max(120).default(""),
+      phone: import_zod.z.string().max(30).default("")
+    }),
+    response: import_zod.z.object({ id: import_zod.z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "hr");
+      const inserted = await db.insert(employees).values({ name: args.name, job: args.job, phone: args.phone }).returning({ id: employees.id });
+      const row = inserted[0];
+      if (!row)
+        throw new Error("تعذّر إنشاء الموظف");
+      await audit(db, caller.id, caller.username, "create_employee", `موظف جديد: ${args.name}`);
+      ctx.invalidateQueries();
+      return { id: row.id };
+    }
+  }),
+  updateEmployee: defineAction({
+    description: "Edits an employee record.",
+    request: import_zod.z.object({
+      token: tokenField,
+      id: import_zod.z.number().int().positive(),
+      name: import_zod.z.string().trim().min(1).max(160),
+      job: import_zod.z.string().max(120).default(""),
+      phone: import_zod.z.string().max(30).default("")
+    }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "hr");
+      await db.update(employees).set({ name: args.name, job: args.job, phone: args.phone }).where(import_drizzle_orm.eq(employees.id, args.id));
+      await audit(db, caller.id, caller.username, "update_employee", `تعديل موظف: ${args.name}`);
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  deleteEmployee: defineAction({
+    description: "Deletes an employee and their leave records.",
+    request: import_zod.z.object({ token: tokenField, id: import_zod.z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "hr");
+      await db.delete(leaves).where(import_drizzle_orm.eq(leaves.employeeId, args.id));
+      await db.delete(employees).where(import_drizzle_orm.eq(employees.id, args.id));
+      await audit(db, caller.id, caller.username, "delete_employee", `حذف موظف رقم ${args.id}`);
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  createLeave: defineAction({
+    description: "Records an employee leave.",
+    request: import_zod.z.object({
+      token: tokenField,
+      employeeId: import_zod.z.number().int().positive(),
+      fromDate: import_zod.z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      toDate: import_zod.z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      type: import_zod.z.string().max(60).default("سنوية"),
+      note: import_zod.z.string().max(300).default("")
+    }),
+    response: import_zod.z.object({ id: import_zod.z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "hr");
+      const inserted = await db.insert(leaves).values({
+        employeeId: args.employeeId,
+        fromDate: args.fromDate,
+        toDate: args.toDate,
+        type: args.type,
+        note: args.note
+      }).returning({ id: leaves.id });
+      const row = inserted[0];
+      if (!row)
+        throw new Error("تعذّر تسجيل الإجازة");
+      await audit(db, caller.id, caller.username, "create_leave", `إجازة ${args.type} من ${args.fromDate} إلى ${args.toDate}`);
+      ctx.invalidateQueries();
+      return { id: row.id };
+    }
+  }),
+  deleteLeave: defineAction({
+    description: "Deletes a leave record.",
+    request: import_zod.z.object({ token: tokenField, id: import_zod.z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "hr");
+      await db.delete(leaves).where(import_drizzle_orm.eq(leaves.id, args.id));
+      await audit(db, caller.id, caller.username, "delete_leave", `حذف إجازة رقم ${args.id}`);
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  listNotifications: defineAction({
+    description: "Lists the signed-in user's notifications, newest first.",
+    request: import_zod.z.object({ token: tokenField }),
+    response: import_zod.z.object({
+      notifications: import_zod.z.array(import_zod.z.object({
+        id: import_zod.z.number(),
+        title: import_zod.z.string(),
+        body: import_zod.z.string(),
+        read: import_zod.z.boolean(),
+        createdAt: import_zod.z.string()
+      }))
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "notifications");
+      const rows = await db.select().from(notifications).where(import_drizzle_orm.eq(notifications.userId, caller.id)).orderBy(import_drizzle_orm.desc(notifications.id)).limit(200);
+      return {
+        notifications: rows.map((n) => ({
+          id: n.id,
+          title: n.title,
+          body: n.body,
+          read: n.read,
+          createdAt: n.createdAt.toISOString()
+        }))
+      };
+    }
+  }),
+  markNotificationRead: defineAction({
+    description: "Marks one notification as read.",
+    request: import_zod.z.object({ token: tokenField, id: import_zod.z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      await db.update(notifications).set({ read: true }).where(import_drizzle_orm.and(import_drizzle_orm.eq(notifications.id, args.id), import_drizzle_orm.eq(notifications.userId, caller.id)));
+      return { ok: true };
+    }
+  }),
+  markAllNotificationsRead: defineAction({
+    description: "Marks all of the signed-in user's notifications as read.",
+    request: import_zod.z.object({ token: tokenField }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      await db.update(notifications).set({ read: true }).where(import_drizzle_orm.eq(notifications.userId, caller.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  listAudit: defineAction({
+    description: "Control reports: every operation by every user with date and time, filterable by user, action, period and search text. The audit log cannot be deleted.",
+    request: import_zod.z.object({
+      token: tokenField,
+      userId: import_zod.z.number().int().positive().optional(),
+      action: import_zod.z.string().max(60).optional(),
+      from: import_zod.z.string().max(10).optional(),
+      to: import_zod.z.string().max(10).optional(),
+      search: import_zod.z.string().max(120).optional(),
+      limit: import_zod.z.number().int().positive().max(1000).default(300)
+    }),
+    response: import_zod.z.object({
+      entries: import_zod.z.array(import_zod.z.object({
+        id: import_zod.z.number(),
+        userId: import_zod.z.number().nullable(),
+        userName: import_zod.z.string(),
+        username: import_zod.z.string(),
+        action: import_zod.z.string(),
+        details: import_zod.z.string(),
+        createdAt: import_zod.z.string()
+      })),
+      users: import_zod.z.array(import_zod.z.object({ id: import_zod.z.number(), fullName: import_zod.z.string(), username: import_zod.z.string() }))
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "audit");
+      const userRows = await db.select().from(users);
+      const userById = new Map(userRows.map((u) => [u.id, u]));
+      const rows = await db.select().from(auditLog).orderBy(import_drizzle_orm.desc(auditLog.id)).limit(5000);
+      const fromMs = args.from ? new Date(`${args.from}T00:00:00`).getTime() : null;
+      const toMs = args.to ? new Date(`${args.to}T23:59:59`).getTime() : null;
+      const search = args.search?.trim().toLowerCase() ?? "";
+      const filtered = rows.filter((r) => {
+        if (args.userId && r.userId !== args.userId)
+          return false;
+        if (args.action && r.action !== args.action)
+          return false;
+        const t = r.createdAt.getTime();
+        if (fromMs !== null && t < fromMs)
+          return false;
+        if (toMs !== null && t > toMs)
+          return false;
+        if (search && !`${r.details} ${r.username} ${userById.get(r.userId ?? -1)?.fullName ?? ""}`.toLowerCase().includes(search)) {
+          return false;
+        }
+        return true;
+      });
+      return {
+        entries: filtered.slice(0, args.limit).map((r) => ({
+          id: r.id,
+          userId: r.userId,
+          userName: r.userId ? userById.get(r.userId)?.fullName ?? r.username : r.username,
+          username: r.username,
+          action: r.action,
+          details: r.details,
+          createdAt: r.createdAt.toISOString()
+        })),
+        users: userRows.map((u) => ({
+          id: u.id,
+          fullName: u.fullName,
+          username: u.username
+        }))
+      };
+    }
+  }),
+  getDashboard: defineAction({
+    description: "Dashboard: the numbered ten-stage workflow pipeline (١ الاستقبال … ١٠ الفاتورة) with per-stage counts, closed/rejected counts, pending approvals, totals and the caller's pending tasks.",
+    request: import_zod.z.object({ token: tokenField }),
+    response: import_zod.z.object({
+      clientsCount: import_zod.z.number(),
+      projectsCount: import_zod.z.number(),
+      stageCounts: import_zod.z.object({
+        s1: import_zod.z.number(),
+        s2: import_zod.z.number(),
+        s3: import_zod.z.number(),
+        s4: import_zod.z.number(),
+        s5: import_zod.z.number(),
+        s6: import_zod.z.number(),
+        s7: import_zod.z.number(),
+        s8: import_zod.z.number(),
+        s9: import_zod.z.number(),
+        s10: import_zod.z.number(),
+        closed: import_zod.z.number(),
+        rejected: import_zod.z.number()
+      }),
+      pendingGm: import_zod.z.number(),
+      pendingFinancial: import_zod.z.number(),
+      quotationsCount: import_zod.z.number(),
+      totalDebts: import_zod.z.number(),
+      myPendingTasks: import_zod.z.number(),
+      unread: import_zod.z.number()
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "dashboard");
+      const projectRows = await db.select().from(projects);
+      const quoteRows = await db.select().from(quotations);
+      const clientRows = await db.select().from(clients);
+      const assignmentRows = await db.select().from(assignments);
+      const noteRows = await db.select().from(notifications).where(import_drizzle_orm.eq(notifications.userId, caller.id));
+      const latestQuoteByProject = new Map;
+      for (const q of [...quoteRows].sort((a, b) => a.id - b.id)) {
+        if (!q.supersededBy)
+          latestQuoteByProject.set(q.projectId, q);
+      }
+      const stageOf = (p) => {
+        const q = latestQuoteByProject.get(p.id);
+        if (q) {
+          switch (q.status) {
+            case "draft":
+            case "sent":
+              return 6;
+            case "client_accepted":
+              return 7;
+            case "gm_approved":
+              return 8;
+            case "financially_approved":
+              return 10;
+            default:
+              break;
+          }
+        }
+        switch (p.status) {
+          case "new":
+            return 1;
+          case "assigned": {
+            const mine = assignmentRows.filter((a) => a.projectId === p.id);
+            return mine.some((a) => a.acceptedAt) ? 4 : 2;
+          }
+          case "inspection_sent":
+            return 4;
+          case "inspection_accepted":
+            return 5;
+          case "inspection_rejected":
+            return 2;
+          default:
+            return 1;
+        }
+      };
+      const stageCounts = {
+        s1: 0,
+        s2: 0,
+        s3: 0,
+        s4: 0,
+        s5: 0,
+        s6: 0,
+        s7: 0,
+        s8: 0,
+        s9: 0,
+        s10: 0,
+        closed: 0,
+        rejected: 0
+      };
+      const disbRows = await db.select().from(disbursements);
+      const allQuoteItems = await db.select().from(quotationItems);
+      for (const p of projectRows) {
+        if (p.status === "completed") {
+          stageCounts.closed += 1;
+          continue;
+        }
+        if (p.status === "cancelled") {
+          stageCounts.rejected += 1;
+          continue;
+        }
+        const q = latestQuoteByProject.get(p.id);
+        if (q && (q.status === "client_rejected" || q.status === "gm_rejected")) {
+          stageCounts.rejected += 1;
+          continue;
+        }
+        let stage = stageOf(p);
+        if (q && q.status === "gm_approved") {
+          const lines = allQuoteItems.filter((i) => i.quotationId === q.id);
+          const complete = lines.length > 0 && lines.every((l) => disbRows.filter((d) => d.quotationItemId === l.id).reduce((s, d) => s + d.qty, 0) >= l.qty);
+          if (complete)
+            stage = 9;
+        }
+        if (stage === 4) {
+          const mine = assignmentRows.filter((a) => a.projectId === p.id);
+          const anyAccepted = mine.some((a) => a.acceptedAt);
+          if (anyAccepted && p.status === "assigned")
+            stage = 3;
+        }
+        const key = `s${stage}`;
+        stageCounts[key] += 1;
+      }
+      const approvedQuotes = quoteRows.filter((q) => q.status === "financially_approved");
+      const itemRows = await db.select().from(quotationItems);
+      const returnRows = await db.select().from(materialReturns);
+      const paymentRows = await db.select().from(payments);
+      const itemById = new Map(itemRows.map((i) => [i.id, i]));
+      const quoteById = new Map(approvedQuotes.map((q) => [q.id, q]));
+      let debts = clientRows.reduce((s, c) => s + c.openingBalance, 0);
+      debts += approvedQuotes.reduce((s, q) => s + q.total, 0);
+      for (const r of returnRows) {
+        const item = itemById.get(r.quotationItemId);
+        const q = quoteById.get(r.quotationId);
+        if (item && q)
+          debts -= r.qty * item.unitPrice * (1 + q.taxRate / 100);
+      }
+      debts -= paymentRows.reduce((s, p) => s + p.amount, 0);
+      return {
+        clientsCount: clientRows.length,
+        projectsCount: projectRows.length,
+        stageCounts,
+        pendingGm: quoteRows.filter((q) => q.status === "client_accepted").length,
+        pendingFinancial: quoteRows.filter((q) => q.status === "gm_approved").length,
+        quotationsCount: quoteRows.length,
+        totalDebts: round2(debts),
+        myPendingTasks: assignmentRows.filter((a) => a.technicianId === caller.id && !a.acceptedAt).length,
+        unread: noteRows.filter((n) => !n.read).length
+      };
+    }
+  }),
+  backupData: defineAction({
+    description: "Exports a full JSON backup of all business data (the audit log is intentionally excluded and is preserved on restore).",
+    request: import_zod.z.object({ token: tokenField }),
+    response: import_zod.z.object({ json: import_zod.z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "settings");
+      const data = {
+        version: 1,
+        exportedAt: new Date().toISOString(),
+        users: await db.select().from(users),
+        clients: await db.select().from(clients),
+        projects: await db.select().from(projects),
+        assignments: await db.select().from(assignments),
+        siteMedia: await db.select().from(siteMedia),
+        items: await db.select().from(items),
+        quotations: await db.select().from(quotations),
+        quotationItems: await db.select().from(quotationItems),
+        disbursements: await db.select().from(disbursements),
+        materialReturns: await db.select().from(materialReturns),
+        contracts: await db.select().from(contracts),
+        payments: await db.select().from(payments),
+        financeEntries: await db.select().from(financeEntries),
+        employees: await db.select().from(employees),
+        leaves: await db.select().from(leaves),
+        notifications: await db.select().from(notifications),
+        counters: await db.select().from(counters),
+        accounts: await db.select().from(accounts),
+        journalEntries: await db.select().from(journalEntries),
+        invoices: await db.select().from(invoices),
+        settings: await db.select().from(settings)
+      };
+      await audit(db, caller.id, caller.username, "backup", "تنزيل نسخة احتياطية");
+      return { json: JSON.stringify(data) };
+    }
+  }),
+  restoreData: defineAction({
+    privileged: PRIV_HASH_VERIFY,
+    description: "Restores a JSON backup, replacing all business data; the audit log is preserved. Requires the system-setup code.",
+    request: import_zod.z.object({
+      token: tokenField,
+      code: import_zod.z.string().min(1).max(40),
+      json: import_zod.z.string().min(2).max(60000000)
+    }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "settings");
+      const settingsRows = await db.select().from(settings).where(import_drizzle_orm.eq(settings.id, 1));
+      const s = settingsRows[0];
+      if (!s || !await verifySecret(args.code, s.setupCodeHash)) {
+        throw new Error("رمز تهيئة النظام غير صحيح");
+      }
+      let data;
+      try {
+        const parsed = JSON.parse(args.json);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error("bad");
+        }
+        data = parsed;
+      } catch {
+        throw new Error("ملف النسخة الاحتياطية غير صالح");
+      }
+      const rowsOf = (key) => {
+        const v = data[key];
+        return Array.isArray(v) ? v : [];
+      };
+      const revive = (row) => {
+        const out = {};
+        for (const [k, v] of Object.entries(row)) {
+          if (typeof v === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(v)) {
+            out[k] = new Date(v);
+          } else {
+            out[k] = v;
+          }
+        }
+        return out;
+      };
+      await db.delete(notifications);
+      await db.delete(leaves);
+      await db.delete(employees);
+      await db.delete(financeEntries);
+      await db.delete(journalEntries);
+      await db.delete(invoices);
+      await db.delete(accounts);
+      await db.delete(payments);
+      await db.delete(contracts);
+      await db.delete(materialReturns);
+      await db.delete(disbursements);
+      await db.delete(quotationItems);
+      await db.delete(quotations);
+      await db.delete(items);
+      await db.delete(siteMedia);
+      await db.delete(assignments);
+      await db.delete(projects);
+      await db.delete(clients);
+      await db.delete(users);
+      await db.delete(counters);
+      const insertAll = async (table, key) => {
+        for (const row of rowsOf(key)) {
+          await db.insert(table).values(revive(row));
+        }
+      };
+      await insertAll(users, "users");
+      await insertAll(clients, "clients");
+      await insertAll(projects, "projects");
+      await insertAll(assignments, "assignments");
+      await insertAll(siteMedia, "siteMedia");
+      await insertAll(items, "items");
+      await insertAll(quotations, "quotations");
+      await insertAll(quotationItems, "quotationItems");
+      await insertAll(disbursements, "disbursements");
+      await insertAll(materialReturns, "materialReturns");
+      await insertAll(contracts, "contracts");
+      await insertAll(payments, "payments");
+      await insertAll(financeEntries, "financeEntries");
+      await insertAll(employees, "employees");
+      await insertAll(leaves, "leaves");
+      await insertAll(notifications, "notifications");
+      await insertAll(counters, "counters");
+      await insertAll(accounts, "accounts");
+      await insertAll(journalEntries, "journalEntries");
+      await insertAll(invoices, "invoices");
+      const settingsBackup = rowsOf("settings")[0];
+      if (settingsBackup) {
+        const revived = revive(settingsBackup);
+        delete revived["id"];
+        await db.update(settings).set(revived).where(import_drizzle_orm.eq(settings.id, 1));
+      }
+      await ensureSeed(ctx, db);
+      await enforceAdminIntegrity(db);
+      await audit(db, caller.id, caller.username, "restore", "استعادة نسخة احتياطية");
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  resetSystem: defineAction({
+    privileged: PRIV_HASH_VERIFY,
+    description: "System reset (تصفير النظام): permanently wipes all business data and user accounts, keeping company settings; the admin account returns to 1/1. Requires the system-setup code.",
+    request: import_zod.z.object({
+      token: tokenField,
+      code: import_zod.z.string().min(1).max(40)
+    }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "settings");
+      const settingsRows = await db.select().from(settings).where(import_drizzle_orm.eq(settings.id, 1));
+      const s = settingsRows[0];
+      if (!s || !await verifySecret(args.code, s.setupCodeHash)) {
+        await audit(db, caller.id, caller.username, "reset_failed", "محاولة تصفير برمز خاطئ");
+        throw new Error("رمز تهيئة النظام غير صحيح");
+      }
+      await db.delete(notifications);
+      await db.delete(leaves);
+      await db.delete(employees);
+      await db.delete(financeEntries);
+      await db.delete(journalEntries);
+      await db.delete(invoices);
+      await db.delete(accounts);
+      await db.delete(payments);
+      await db.delete(contracts);
+      await db.delete(materialReturns);
+      await db.delete(disbursements);
+      await db.delete(quotationItems);
+      await db.delete(quotations);
+      await db.delete(items);
+      await db.delete(siteMedia);
+      await db.delete(assignments);
+      await db.delete(projects);
+      await db.delete(clients);
+      await db.delete(users);
+      await db.delete(counters);
+      await db.delete(auditLog);
+      await ensureSeed(ctx, db);
+      await audit(db, null, caller.username, "system_reset", `تصفير النظام بواسطة ${caller.fullName} — عادت الحسابات إلى مدير النظام 1/1 فقط`);
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  })
+};
