@@ -1,10 +1,19 @@
+// Typed RPC client. Types come straight from `server/src/actions.ts` — no
+// codegen. `createActionClient` returns a proxy that POSTs `{action, args}`
+// to `/api/actions` and returns the typed response.
+//
+// `import type { Actions }` is type-only by design: the client bundle never
+// pulls in any server runtime. With `verbatimModuleSyntax: true`, dropping
+// `type` is a compile error.
+
 import type { Actions } from "../../server/src/actions";
 import { createActionClient } from "@hatch/space-sdk/client";
 
-// نظام 1 على Vercel: الأكشنات على /api/actions مع JWT في Authorization.
+// النظام المدمج على Vercel: الأكشنات على /api/actions مع JWT في Authorization.
 // - التوكن يُخزَّن في localStorage عند نجاح login ويُمسح عند 401 أو تسجيل الخروج.
-// - login نفسه يعيد 200 مع {ok:false} عند فشل البيانات، فلا يطلق إعادة التحميل.
-export const TOKEN_KEY = "nzm1-token";
+// - دخول خاطئ يرفضه الخادم برسالة خطأ (بلا 401)، فلا يطلق إعادة التحميل.
+// - مفتاح التخزين نفسه المستخدم في App.tsx (mshry-projects-token).
+export const TOKEN_KEY = "mshry-projects-token";
 
 function authFetch(input: any, init?: any): Promise<Response> {
   let token: string | null = null;
@@ -19,7 +28,6 @@ function authFetch(input: any, init?: any): Promise<Response> {
     if (res.status === 401) {
       try {
         localStorage.removeItem(TOKEN_KEY);
-        localStorage.removeItem("nzm1-user");
       } catch {
         // تجاهل
       }
