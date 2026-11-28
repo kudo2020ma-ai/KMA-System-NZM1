@@ -1,475 +1,4503 @@
-// نظام 1 — الأكشنات على Neon Postgres.
-// نسخة من server/src/actions.ts في المساحة بعد تحويل طبقة البيانات:
-// - ctx.db هو Drizzle على @vercel/postgres (بدل Bun SQLite) ويُستخدم مباشرة.
-// - كلمات المرور مجزأة scrypt (api/nzm1-crypto.js) بدل النص الصريح.
-// - عدّادات count(*) تُحوَّل إلى Number لأن Postgres يعيد bigint كنص.
-// - login يعيد token: null هنا؛ الموزّع api/actions.js يحقن JWT الحقيقي بعد نجاح الدخول.
-// - createReturn: إصلاح خطأ المساحة (.returning من جدول materialIssues بدل materialReturns).
-// - saveUser: رفع rev عند تغيير كلمة المرور/الدور/اسم المستخدم/التفعيل لإبطال جلسات المستخدم.
+// Actions — نظام إدارة المشاريع (شركة بصمة المشاعر المتطورة)
+//
+// Security model (fixes the old system's defects by construction):
+// - ALL state lives in this one server database. The browser keeps only an
+//   opaque session token — there is no local data mode and no sync/merge,
+//   so a failed connection can never silently fork the data, and a deleted
+//   row is deleted for every device at once.
+// - Login is checked server-side against the shared users table, so any
+//   registered user can sign in from any device.
+// - Passwords are stored only as salted scrypt hashes.
+// - usernames are UNIQUE in the database — duplicates cannot be created.
+// - Every action re-validates the session (active user + rev match) and
+//   re-checks the caller's screen permission on the server.
+
+import { randomBytes } from "node:crypto";
 import { z } from "zod";
-import { asc, desc, eq, sql } from "drizzle-orm";
+import { and, asc, desc, eq } from "drizzle-orm";
 import * as schema from "./schema";
 import { defineAction, type Ctx } from "./define-action";
-// @ts-ignore — وحدة JS بلا أنواع؛ الإعلان في nzm1-crypto.d.ts
-import { hashPassword, verifyPassword } from "../../api/nzm1-crypto";
+// @ts-ignore — وحدة JS بلا أنواع؛ الإعلان في mrg-crypto.d.ts
+import { hashPassword, verifyPassword } from "../../api/mrg-crypto";
 
-const DEFAULT_ACCOUNTS: [string, string, string][] = [
-  ["12101001", "الصندوق", "asset"], ["12201001", "البنك", "asset"], ["12301", "العملاء", "asset"], ["12401001", "المخزون", "asset"],
-  ["12501", "المشاريع تحت التنفيذ WIP", "asset"], ["22101", "الموردون", "liability"], ["22106001", "ضريبة القيمة المضافة المستحقة", "liability"],
-  ["31101001", "تكلفة المبيعات / المواد", "expense"], ["31201001", "الرواتب والأجور", "expense"], ["31301", "مصروفات تشغيلية", "expense"],
-  ["41101001", "إيرادات المبيعات والمشاريع", "revenue"], ["41201", "إيرادات عقود الصيانة", "revenue"], ["10101", "رأس المال", "equity"],
-];
+type DB = Ctx["db"];
+type UserRow = typeof schema.users.$inferSelect;
 
-async function ensureSeed(ctx: Ctx) {
-  const db = ctx.db;
-  const us = await db.select().from(schema.users).limit(1);
-  if (us.length === 0) {
-    await db.insert(schema.users).values({ username: "1", passwordHash: hashPassword("1"), name: "مدير النظام", role: "admin", phone: "" });
-  }
-  const ac = await db.select().from(schema.accounts).limit(1);
-  if (ac.length === 0) {
-    for (const [code, name, type] of DEFAULT_ACCOUNTS) await db.insert(schema.accounts).values({ code, name, type });
-  }
-  const st = await db.select().from(schema.settings);
-  if (st.length === 0) {
-    const defaults: [string, string][] = [["company_name", "شركة بصمة المشاعر المتطورة"], ["cr", "4031264916"], ["vat_rate", "15"], ["setup_code", "1805"], ["phone", "0555645215"], ["email", "bassmat.co@gmail.com"], ["address", "العزيزية — شارع عبدالله الخياط، مكة المكرمة"]];
-    for (const [key, value] of defaults) await db.insert(schema.settings).values({ key, value });
+// ------------------------------------------------------------------ perms
+export const ALL_PERMISSIONS = [
+  "dashboard",
+  "projects",
+  "clients",
+  "my_tasks",
+  "quotations",
+  "approval",
+  "disbursement",
+  "returns",
+  "contracts",
+  "finance_approval",
+  "accounts",
+  "reports",
+  "items",
+  "audit",
+  "users",
+  "hr",
+  "notifications",
+  "settings",
+] as const;
+
+const permEnum = z.enum(ALL_PERMISSIONS);
+const roleEnum = z.enum([
+  "admin",
+  "gm",
+  "projects_manager",
+  "accounts",
+  "storekeeper",
+  "technician",
+  "hr",
+  "secretariat",
+]);
+
+export const ROLE_DEFAULT_PERMISSIONS: Record<string, string[]> = {
+  admin: [...ALL_PERMISSIONS],
+  gm: [
+    "dashboard",
+    "projects",
+    "clients",
+    "quotations",
+    "approval",
+    "finance_approval",
+    "accounts",
+    "reports",
+    "notifications",
+    "items",
+  ],
+  projects_manager: [
+    "dashboard",
+    "projects",
+    "clients",
+    "my_tasks",
+    "quotations",
+    "notifications",
+    "items",
+  ],
+  accounts: [
+    "dashboard",
+    "clients",
+    "disbursement",
+    "returns",
+    "finance_approval",
+    "accounts",
+    "reports",
+    "notifications",
+    "items",
+    "users",
+  ],
+  storekeeper: ["disbursement", "returns", "notifications", "items"],
+  technician: ["my_tasks", "notifications"],
+  hr: ["hr", "notifications"],
+  secretariat: ["contracts", "notifications"],
+};
+
+// ------------------------------------------------------------------ crypto
+// التشفير مباشر هنا (api/mrg-crypto.js): scrypt بصيغة scrypt:<salt hex>:<hash hex>
+// كما في المساحة المدمجة (privileged.ts). لا توجد دوال privileged على Vercel.
+function hashSecret(secret: string): string {
+  return hashPassword(secret);
+}
+
+function verifySecret(secret: string, stored: string): boolean {
+  return verifyPassword(stored, secret);
+}
+
+// حقول privileged: في تعريفات الأكشنات أدناه تُترك فارغة — لا معنى لها خارج
+// المساحة، وتُقبلها define-action المحلية كحقل اختياري.
+const PRIV_HASH: unknown[] = [];
+const PRIV_VERIFY: unknown[] = [];
+const PRIV_HASH_VERIFY: unknown[] = [];
+const PRIV_LOGIN: unknown[] = [];
+
+// ------------------------------------------------------------------ helpers
+function permsOf(user: UserRow): string[] {
+  try {
+    const parsed: unknown = JSON.parse(user.permissions);
+    return Array.isArray(parsed)
+      ? parsed.filter((p): p is string => typeof p === "string")
+      : [];
+  } catch {
+    return [];
   }
 }
 
-function todayStr() { return new Date().toISOString().slice(0, 10); }
-function fmtDate(d: Date) { return d.toISOString(); }
+function userOut(user: UserRow) {
+  return {
+    id: user.id,
+    username: user.username,
+    fullName: user.fullName,
+    role: user.role,
+    phone: user.phone,
+    permissions: permsOf(user),
+    active: user.active,
+    rev: user.rev,
+    createdAt: user.createdAt.toISOString(),
+  };
+}
 
+const userOutSchema = z.object({
+  id: z.number(),
+  username: z.string(),
+  fullName: z.string(),
+  role: roleEnum,
+  phone: z.string(),
+  permissions: z.array(z.string()),
+  active: z.boolean(),
+  rev: z.number(),
+  createdAt: z.string(),
+});
+
+const okSchema = z.object({ ok: z.literal(true) });
+
+async function audit(
+  db: DB,
+  userId: number | null,
+  username: string,
+  action: string,
+  details = "",
+) {
+  await db.insert(schema.auditLog).values({ userId, username, action, details });
+}
+
+/** Create the settings row and the protected admin account (1/1) once. */
+async function ensureSeed(ctx: Ctx, db: DB) {
+  const existingSettings = await db
+    .select()
+    .from(schema.settings)
+    .where(eq(schema.settings.id, 1));
+  if (!existingSettings[0]) {
+    await db.insert(schema.settings).values({
+      id: 1,
+      setupCodeHash: await hashSecret("1805"),
+    });
+  }
+  const admins = await db
+    .select()
+    .from(schema.users)
+    .where(eq(schema.users.username, "1"));
+  if (!admins[0]) {
+    await db.insert(schema.users).values({
+      username: "1",
+      passwordHash: await hashSecret("1"),
+      fullName: "مدير النظام",
+      role: "admin",
+      phone: "",
+      permissions: JSON.stringify([...ALL_PERMISSIONS]),
+      active: true,
+      rev: 1,
+    });
+  }
+  await ensureAccounts(db);
+}
+
+/** The account "1" is always the active system admin with full permissions. */
+async function enforceAdminIntegrity(db: DB) {
+  const rows = await db
+    .select()
+    .from(schema.users)
+    .where(eq(schema.users.username, "1"));
+  const admin = rows[0];
+  if (!admin) return;
+  const perms = permsOf(admin);
+  const broken =
+    admin.role !== "admin" ||
+    !admin.active ||
+    admin.fullName !== "مدير النظام" ||
+    perms.length !== ALL_PERMISSIONS.length ||
+    !ALL_PERMISSIONS.every((p) => perms.includes(p));
+  if (broken) {
+    await db
+      .update(schema.users)
+      .set({
+        role: "admin",
+        active: true,
+        fullName: "مدير النظام",
+        permissions: JSON.stringify([...ALL_PERMISSIONS]),
+        rev: admin.rev + 1,
+      })
+      .where(eq(schema.users.id, admin.id));
+  }
+}
+
+async function getAuth(ctx: Ctx, _token: string): Promise<UserRow> {
+  // على Vercel لا توجد جلسات في جدول sessions: الموزّع api/actions.js تحقق
+  // من JWT ومن مطابقة rev قبل الوصول إلى هنا، فيُعاد تحميل المستخدم من
+  // ctx.user (هوية التوكن) والتحقق من أنه ما زال نشطًا فقط.
+  const db = ctx.db;
+  const id = ctx.user?.id;
+  if (!id) throw new Error("انتهت الجلسة — سجّل الدخول من جديد");
+  const users = await db
+    .select()
+    .from(schema.users)
+    .where(eq(schema.users.id, id));
+  const user = users[0];
+  if (!user || !user.active) {
+    throw new Error("انتهت الجلسة — سجّل الدخول من جديد");
+  }
+  return user;
+}
+
+function requirePerm(user: UserRow, screen: string) {
+  if (user.role === "admin") return;
+  if (!permsOf(user).includes(screen)) {
+    throw new Error("ليست لديك صلاحية الوصول إلى هذه الشاشة");
+  }
+}
+
+function requireAnyPerm(user: UserRow, screens: string[]) {
+  if (user.role === "admin") return;
+  const perms = permsOf(user);
+  if (!screens.some((s) => perms.includes(s))) {
+    throw new Error("ليست لديك صلاحية الوصول إلى هذه البيانات");
+  }
+}
+
+async function notifyUsers(
+  db: DB,
+  userIds: number[],
+  title: string,
+  body: string,
+) {
+  const unique = [...new Set(userIds)];
+  for (const userId of unique) {
+    await db.insert(schema.notifications).values({ userId, title, body });
+  }
+}
+
+/** Notify every active user whose permissions include the given screen. */
+async function notifyByPermission(
+  db: DB,
+  screen: string,
+  title: string,
+  body: string,
+  excludeUserId?: number,
+) {
+  const all = await db.select().from(schema.users);
+  const targets = all
+    .filter((u) => u.active && u.id !== excludeUserId)
+    .filter((u) => u.role === "admin" || permsOf(u).includes(screen))
+    .map((u) => u.id);
+  await notifyUsers(db, targets, title, body);
+}
+
+async function nextSerial(
+  db: DB,
+  counterName: string,
+  prefix: string,
+  isUsed: (serial: string) => Promise<boolean>,
+): Promise<string> {
+  const rows = await db
+    .select()
+    .from(schema.counters)
+    .where(eq(schema.counters.name, counterName));
+  let value = (rows[0]?.value ?? 0) + 1;
+  let serial = `${prefix}-${String(value).padStart(4, "0")}`;
+  while (await isUsed(serial)) {
+    value += 1;
+    serial = `${prefix}-${String(value).padStart(4, "0")}`;
+  }
+  if (rows[0]) {
+    await db
+      .update(schema.counters)
+      .set({ value })
+      .where(eq(schema.counters.name, counterName));
+  } else {
+    await db.insert(schema.counters).values({ name: counterName, value });
+  }
+  return serial;
+}
+
+function round2(n: number): number {
+  return Math.round((n + Number.EPSILON) * 100) / 100;
+}
+
+const tokenField = z.string().min(10).max(200);
+
+// ------------------------------------------------------------------ ledger
+// Chart of accounts merged from نظام 1: 13 default accounts, created once.
+export const DEFAULT_ACCOUNTS: [string, string, string][] = [
+  ["12101001", "الصندوق", "asset"],
+  ["12201001", "البنك", "asset"],
+  ["12301", "العملاء", "asset"],
+  ["12401001", "المخزون", "asset"],
+  ["12501", "المشاريع تحت التنفيذ WIP", "asset"],
+  ["22101", "الموردون", "liability"],
+  ["22106001", "ضريبة القيمة المضافة المستحقة", "liability"],
+  ["31101001", "تكلفة المبيعات / المواد", "expense"],
+  ["31201001", "الرواتب والأجور", "expense"],
+  ["31301", "مصروفات تشغيلية", "expense"],
+  ["41101001", "إيرادات المبيعات والمشاريع", "revenue"],
+  ["41201", "إيرادات عقود الصيانة", "revenue"],
+  ["10101", "رأس المال", "equity"],
+];
+
+async function ensureAccounts(db: DB) {
+  const existing = await db.select().from(schema.accounts);
+  if (existing.length > 0) return;
+  for (const [code, name, type] of DEFAULT_ACCOUNTS) {
+    await db.insert(schema.accounts).values({
+      code,
+      name,
+      type: type as "asset" | "liability" | "equity" | "revenue" | "expense",
+    });
+  }
+}
+
+function todayStrServer(): string {
+  const d = new Date();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${d.getFullYear()}-${m}-${day}`;
+}
+
+type JournalLine = { accountCode: string; debit: number; credit: number };
+
+/** Posts one balanced double-entry journal (all lines share date/description/ref). */
+async function postJournal(
+  db: DB,
+  opts: {
+    dateStr: string;
+    description: string;
+    refType: string;
+    refId: number | null;
+    createdBy: number;
+    lines: JournalLine[];
+  },
+) {
+  const accountRows = await db.select().from(schema.accounts);
+  const nameByCode = new Map(accountRows.map((a) => [a.code, a.name]));
+  for (const line of opts.lines) {
+    if (line.debit === 0 && line.credit === 0) continue;
+    await db.insert(schema.journalEntries).values({
+      entryDate: opts.dateStr,
+      description: opts.description,
+      accountCode: line.accountCode,
+      accountName: nameByCode.get(line.accountCode) ?? "",
+      debit: round2(line.debit),
+      credit: round2(line.credit),
+      refType: opts.refType,
+      refId: opts.refId,
+      createdBy: opts.createdBy,
+    });
+  }
+}
+
+// ================================================================== actions
 export const Actions = {
-  bootstrap: defineAction({
-    description: "تهيئة النظام: إنشاء مدير النظام ودليل الحسابات والإعدادات عند أول تشغيل وإرجاع ملخص لوحة التحكم.",
-    request: z.object({}),
-    response: z.object({
-      stats: z.object({ projects: z.number(), activeProjects: z.number(), clients: z.number(), quotationsPending: z.number(), totalReceivable: z.number(), totalCollected: z.number(), invoicesUnpaid: z.number(), contracts: z.number() }),
-      settings: z.record(z.string(), z.string()),
-    }),
-    async handler(ctx) {
-      await ensureSeed(ctx);
-      const db = ctx.db;
-      const projects = await db.select().from(schema.projects);
-      const clients = await db.select().from(schema.clients);
-      const quots = await db.select().from(schema.quotations);
-      const invs = await db.select().from(schema.invoices);
-      const pays = await db.select().from(schema.payments);
-      const cons = await db.select().from(schema.contracts);
-      const stRows = await db.select().from(schema.settings);
-      const settings: Record<string, string> = {}; stRows.forEach(r => { settings[r.key] = r.value; });
-      const receivable = invs.reduce((s, i) => s + (i.total - i.paid), 0);
-      const collected = pays.filter(p => p.kind !== "expense").reduce((s, p) => s + p.amount, 0);
-      return { stats: { projects: projects.length, activeProjects: projects.filter(p => !["closed", "rejected"].includes(p.stage)).length, clients: clients.length, quotationsPending: quots.filter(q => ["draft", "sent", "client_accepted"].includes(q.status)).length, totalReceivable: Math.round(receivable * 100) / 100, totalCollected: Math.round(collected * 100) / 100, invoicesUnpaid: invs.filter(i => i.status !== "paid").length, contracts: cons.length }, settings };
-    },
-  }),
-
+  // -------------------------------------------------------------- auth
   login: defineAction({
-    description: "تسجيل الدخول باسم المستخدم وكلمة المرور.",
-    request: z.object({ username: z.string().trim().min(1).max(60), password: z.string().min(1).max(100) }),
-    response: z.object({ ok: z.boolean(), user: z.object({ id: z.number(), username: z.string(), name: z.string(), role: z.string() }).nullable(), token: z.string().nullable(), message: z.string() }),
-    async handler(ctx, args) {
-      await ensureSeed(ctx);
-      const db = ctx.db;
-      const rows = await db.select().from(schema.users).where(eq(schema.users.username, args.username));
-      const u = rows[0];
-      if (!u || !verifyPassword(u.passwordHash, args.password) || u.active !== 1) return { ok: false, user: null, token: null, message: "بيانات الدخول غير صحيحة أو الحساب موقوف" };
-      return { ok: true, user: { id: u.id, username: u.username, name: u.name, role: u.role }, token: null, message: "تم تسجيل الدخول" };
-    },
-  }),
-
-  // ---- Clients ----
-  listClients: defineAction({
-    description: "قائمة العملاء.",
-    request: z.object({}),
-    response: z.object({ clients: z.array(z.object({ id: z.number(), name: z.string(), phone: z.string(), city: z.string(), address: z.string(), notes: z.string(), created_at: z.string() })) }),
-    async handler(ctx) {
-      const db = ctx.db;
-      const rows = await db.select().from(schema.clients).orderBy(desc(schema.clients.id));
-      return { clients: rows.map(r => ({ id: r.id, name: r.name, phone: r.phone, city: r.city, address: r.address, notes: r.notes, created_at: fmtDate(r.createdAt) })) };
-    },
-  }),
-  createClient: defineAction({
-    description: "إضافة عميل جديد.",
-    request: z.object({ name: z.string().trim().min(1).max(120), phone: z.string().max(30).default(""), city: z.string().max(60).default(""), address: z.string().max(200).default(""), notes: z.string().max(500).default("") }),
-    response: z.object({ id: z.number() }),
-    async handler(ctx, args) {
-      const db = ctx.db;
-      const [r] = await db.insert(schema.clients).values({ name: args.name, phone: args.phone, city: args.city, address: args.address, notes: args.notes }).returning({ id: schema.clients.id });
-      ctx.invalidateQueries(); return { id: r!.id };
-    },
-  }),
-  deleteClient: defineAction({
-    description: "حذف عميل لا توجد عليه مشاريع.",
-    request: z.object({ id: z.number() }),
-    response: z.object({ ok: z.boolean(), message: z.string() }),
-    async handler(ctx, args) {
-      const db = ctx.db;
-      const linked = await db.select().from(schema.projects).where(eq(schema.projects.clientId, args.id));
-      if (linked.length > 0) return { ok: false, message: "لا يمكن حذف عميل مرتبط بمشاريع — الحذف ممنوع لأي مستند تم العمل عليه" };
-      await db.delete(schema.clients).where(eq(schema.clients.id, args.id));
-      ctx.invalidateQueries(); return { ok: true, message: "تم الحذف" };
-    },
-  }),
-
-  // ---- Projects ----
-  listProjects: defineAction({
-    description: "قائمة المشاريع مع مراحلها.",
-    request: z.object({}),
-    response: z.object({ projects: z.array(z.object({ id: z.number(), number: z.string(), clientName: z.string(), clientPhone: z.string(), title: z.string(), city: z.string(), address: z.string(), description: z.string(), stage: z.string(), technicianName: z.string(), managerNotes: z.string(), created_at: z.string() })) }),
-    async handler(ctx) {
-      const db = ctx.db;
-      const rows = await db.select().from(schema.projects).orderBy(desc(schema.projects.id));
-      return { projects: rows.map(r => ({ id: r.id, number: r.number, clientName: r.clientName, clientPhone: r.clientPhone, title: r.title, city: r.city, address: r.address, description: r.description, stage: r.stage, technicianName: r.technicianName, managerNotes: r.managerNotes, created_at: fmtDate(r.createdAt) })) };
-    },
-  }),
-  createProject: defineAction({
-    description: "استقبال مشروع/طلب عميل جديد برقم تلقائي متسلسل.",
-    request: z.object({ clientId: z.number().nullable().default(null), clientName: z.string().trim().min(1).max(120), clientPhone: z.string().max(30).default(""), title: z.string().trim().min(1).max(160), city: z.string().max(60).default(""), address: z.string().max(200).default(""), description: z.string().max(1000).default("") }),
-    response: z.object({ id: z.number(), number: z.string() }),
-    async handler(ctx, args) {
-      const db = ctx.db;
-      const count = await db.select({ c: sql<number>`count(*)` }).from(schema.projects);
-      const num = `P-${String(Number(count[0]?.c ?? 0) + 1).padStart(4, "0")}`;
-      const [r] = await db.insert(schema.projects).values({ number: num, clientId: args.clientId, clientName: args.clientName, clientPhone: args.clientPhone, title: args.title, city: args.city, address: args.address, description: args.description, stage: "intake" }).returning({ id: schema.projects.id });
-      await db.insert(schema.notifications).values({ title: "طلب جديد", body: `${num} — ${args.title} (${args.clientName})`, targetRole: "projects_manager", projectId: r!.id });
-      ctx.invalidateQueries(); return { id: r!.id, number: num };
-    },
-  }),
-  updateProject: defineAction({
-    description: "تحديث مرحلة المشروع أو إسناده لفني أو قرار مدير المشاريع.",
-    request: z.object({ id: z.number(), stage: z.string().max(30).optional(), technicianName: z.string().max(80).optional(), managerNotes: z.string().max(1000).optional() }),
-    response: z.object({ ok: z.boolean() }),
-    async handler(ctx, args) {
-      const db = ctx.db;
-      const patch: Record<string, unknown> = { updatedAt: new Date() };
-      if (args.stage) patch.stage = args.stage;
-      if (args.technicianName !== undefined) patch.technicianName = args.technicianName;
-      if (args.managerNotes !== undefined) patch.managerNotes = args.managerNotes;
-      await db.update(schema.projects).set(patch as any).where(eq(schema.projects.id, args.id));
-      if (args.stage === "assigned" && args.technicianName) {
-        const [p] = await db.select().from(schema.projects).where(eq(schema.projects.id, args.id));
-        if (p) await db.insert(schema.notifications).values({ title: "مهمة جديدة", body: `أُسند إليك المشروع ${p.number} — ${p.title} — العميل: ${p.clientName} ${p.clientPhone} — العنوان: ${p.address} ${p.city}`, targetRole: "technician", projectId: p.id });
-      }
-      ctx.invalidateQueries(); return { ok: true };
-    },
-  }),
-  addVisit: defineAction({
-    description: "تسجيل تقرير معاينة الفني للموقع.",
-    request: z.object({ projectId: z.number(), technicianName: z.string().max(80).default(""), findings: z.string().trim().min(1).max(2000), recommendation: z.string().max(1000).default("") }),
-    response: z.object({ id: z.number() }),
-    async handler(ctx, args) {
-      const db = ctx.db;
-      const [r] = await db.insert(schema.visits).values({ projectId: args.projectId, technicianName: args.technicianName, findings: args.findings, recommendation: args.recommendation }).returning({ id: schema.visits.id });
-      await db.update(schema.projects).set({ stage: "visited", updatedAt: new Date() }).where(eq(schema.projects.id, args.projectId));
-      ctx.invalidateQueries(); return { id: r!.id };
-    },
-  }),
-  listVisits: defineAction({
-    description: "تقارير المعاينة لمشروع.",
-    request: z.object({ projectId: z.number() }),
-    response: z.object({ visits: z.array(z.object({ id: z.number(), technicianName: z.string(), findings: z.string(), recommendation: z.string(), created_at: z.string() })) }),
-    async handler(ctx, args) {
-      const db = ctx.db;
-      const rows = await db.select().from(schema.visits).where(eq(schema.visits.projectId, args.projectId)).orderBy(desc(schema.visits.id));
-      return { visits: rows.map(r => ({ id: r.id, technicianName: r.technicianName, findings: r.findings, recommendation: r.recommendation, created_at: fmtDate(r.createdAt) })) };
-    },
-  }),
-
-  // ---- Quotations ----
-  listQuotations: defineAction({
-    description: "قائمة عروض الأسعار مع بنودها.",
-    request: z.object({}),
-    response: z.object({ quotations: z.array(z.object({ id: z.number(), number: z.string(), projectId: z.number().nullable(), clientName: z.string(), title: z.string(), subtotal: z.number(), vatAmount: z.number(), total: z.number(), status: z.string(), revision: z.string(), hasMaintenance: z.number(), maintenanceAmount: z.number(), notes: z.string(), gmReason: z.string(), created_at: z.string(), items: z.array(z.object({ description: z.string(), qty: z.number(), unitPrice: z.number(), total: z.number() })) })) }),
-    async handler(ctx) {
-      const db = ctx.db;
-      const rows = await db.select().from(schema.quotations).orderBy(desc(schema.quotations.id));
-      const items = await db.select().from(schema.quotationItems);
-      return { quotations: rows.map(r => ({ id: r.id, number: r.number, projectId: r.projectId, clientName: r.clientName, title: r.title, subtotal: r.subtotal, vatAmount: r.vatAmount, total: r.total, status: r.status, revision: r.revision, hasMaintenance: r.hasMaintenance, maintenanceAmount: r.maintenanceAmount, notes: r.notes, gmReason: r.gmReason, created_at: fmtDate(r.createdAt), items: items.filter(i => i.quotationId === r.id).map(i => ({ description: i.description, qty: i.qty, unitPrice: i.unitPrice, total: i.total })) })) };
-    },
-  }),
-  createQuotation: defineAction({
-    description: "إنشاء عرض سعر ببنود وضريبة 15% وترقيم تلقائي.",
-    request: z.object({ projectId: z.number().nullable().default(null), clientName: z.string().trim().min(1).max(120), title: z.string().max(160).default(""), notes: z.string().max(1000).default(""), hasMaintenance: z.boolean().default(false), maintenanceAmount: z.number().min(0).default(0), items: z.array(z.object({ description: z.string().trim().min(1).max(300), qty: z.number().positive(), unitPrice: z.number().min(0) })).min(1).max(100) }),
-    response: z.object({ id: z.number(), number: z.string(), total: z.number() }),
-    async handler(ctx, args) {
-      const db = ctx.db;
-      const stRows = await db.select().from(schema.settings).where(eq(schema.settings.key, "vat_rate"));
-      const vatRate = Number(stRows[0]?.value ?? "15") || 15;
-      const subtotal = args.items.reduce((s, i) => s + i.qty * i.unitPrice, 0) + (args.hasMaintenance ? args.maintenanceAmount : 0);
-      const vatAmount = Math.round(subtotal * vatRate) / 100;
-      const total = Math.round((subtotal + vatAmount) * 100) / 100;
-      const count = await db.select({ c: sql<number>`count(*)` }).from(schema.quotations);
-      const num = `Q-${String(Number(count[0]?.c ?? 0) + 1).padStart(4, "0")}`;
-      const [q] = await db.insert(schema.quotations).values({ number: num, projectId: args.projectId, clientName: args.clientName, title: args.title, subtotal: Math.round(subtotal * 100) / 100, vatRate, vatAmount, total, status: "draft", hasMaintenance: args.hasMaintenance ? 1 : 0, maintenanceAmount: args.maintenanceAmount, notes: args.notes }).returning({ id: schema.quotations.id });
-      for (const it of args.items) await db.insert(schema.quotationItems).values({ quotationId: q!.id, description: it.description, qty: it.qty, unitPrice: it.unitPrice, total: Math.round(it.qty * it.unitPrice * 100) / 100 });
-      if (args.projectId) await db.update(schema.projects).set({ stage: "quoted", updatedAt: new Date() }).where(eq(schema.projects.id, args.projectId));
-      ctx.invalidateQueries(); return { id: q!.id, number: num, total };
-    },
-  }),
-  setQuotationStatus: defineAction({
-    description: "تغيير حالة عرض السعر: قبول/رفض العميل أو اعتماد/رفض المدير العام مع إنشاء صرف المواد والإشعارات عند الاعتماد.",
-    request: z.object({ id: z.number(), status: z.enum(["sent", "client_accepted", "client_rejected", "gm_approved", "gm_rejected"]), reason: z.string().max(500).default("") }),
-    response: z.object({ ok: z.boolean(), message: z.string() }),
-    async handler(ctx, args) {
-      const db = ctx.db;
-      const [q] = await db.select().from(schema.quotations).where(eq(schema.quotations.id, args.id));
-      if (!q) return { ok: false, message: "عرض السعر غير موجود" };
-      await db.update(schema.quotations).set({ status: args.status, gmReason: args.status === "gm_rejected" ? args.reason : q.gmReason }).where(eq(schema.quotations.id, args.id));
-      if (q.projectId) {
-        const stageMap: Record<string, string> = { client_accepted: "client_accepted", gm_approved: "gm_approved", client_rejected: "rejected", gm_rejected: "manager_review" };
-        const st = stageMap[args.status]; if (st) await db.update(schema.projects).set({ stage: st as any, updatedAt: new Date() }).where(eq(schema.projects.id, q.projectId));
-      }
-      if (args.status === "gm_approved") {
-        const items = await db.select().from(schema.quotationItems).where(eq(schema.quotationItems.quotationId, args.id));
-        const existing = await db.select().from(schema.materialIssues).where(eq(schema.materialIssues.quotationId, args.id));
-        if (existing.length === 0) for (const it of items) await db.insert(schema.materialIssues).values({ projectId: q.projectId, quotationId: q.id, itemName: it.description, orderedQty: it.qty, issuedQty: 0, returnedQty: 0 });
-        await db.insert(schema.notifications).values({ title: "اعتماد المدير العام", body: `اعتمد المدير العام عرض ${q.number} — على أمين المستودع صرف المواد وعلى الحسابات المتابعة`, targetRole: "storekeeper", projectId: q.projectId });
-        await db.insert(schema.notifications).values({ title: "عرض معتمد — للسكرتارية", body: `عرض ${q.number} للعميل ${q.clientName} اعتُمد — جهّز العقد إن وُجد`, targetRole: "secretariat", projectId: q.projectId });
-      }
-      ctx.invalidateQueries(); return { ok: true, message: "تم تحديث الحالة" };
-    },
-  }),
-
-  // ---- Materials ----
-  listMaterials: defineAction({
-    description: "قائمة صرف المواد ومرتجعاتها.",
-    request: z.object({}),
-    response: z.object({ issues: z.array(z.object({ id: z.number(), projectId: z.number().nullable(), quotationId: z.number().nullable(), itemName: z.string(), orderedQty: z.number(), issuedQty: z.number(), returnedQty: z.number() })), returns: z.array(z.object({ id: z.number(), clientName: z.string(), itemName: z.string(), qty: z.number(), unitPrice: z.number(), total: z.number(), notes: z.string(), created_at: z.string() })) }),
-    async handler(ctx) {
-      const db = ctx.db;
-      const issues = await db.select().from(schema.materialIssues).orderBy(desc(schema.materialIssues.id));
-      const rets = await db.select().from(schema.materialReturns).orderBy(desc(schema.materialReturns.id));
-      return { issues: issues.map(r => ({ id: r.id, projectId: r.projectId, quotationId: r.quotationId, itemName: r.itemName, orderedQty: r.orderedQty, issuedQty: r.issuedQty, returnedQty: r.returnedQty })), returns: rets.map(r => ({ id: r.id, clientName: r.clientName, itemName: r.itemName, qty: r.qty, unitPrice: r.unitPrice, total: r.total, notes: r.notes, created_at: fmtDate(r.createdAt) })) };
-    },
-  }),
-  issueMaterial: defineAction({
-    description: "صرف كمية من مادة لمشروع.",
-    request: z.object({ id: z.number(), qty: z.number().positive() }),
-    response: z.object({ ok: z.boolean(), message: z.string(), completed: z.boolean() }),
-    async handler(ctx, args) {
-      const db = ctx.db;
-      const [row] = await db.select().from(schema.materialIssues).where(eq(schema.materialIssues.id, args.id));
-      if (!row) return { ok: false, message: "البند غير موجود", completed: false };
-      const newIssued = Math.min(row.orderedQty, row.issuedQty + args.qty);
-      await db.update(schema.materialIssues).set({ issuedQty: newIssued }).where(eq(schema.materialIssues.id, args.id));
-      let completed = false;
-      if (row.projectId) {
-        const all = await db.select().from(schema.materialIssues).where(eq(schema.materialIssues.projectId, row.projectId));
-        if (all.every(m => (m.id === row.id ? newIssued : m.issuedQty) + m.returnedQty >= m.orderedQty) && all.length > 0) { completed = true; await db.update(schema.projects).set({ stage: "materials_done", updatedAt: new Date() }).where(eq(schema.projects.id, row.projectId)); }
-      }
-      ctx.invalidateQueries(); return { ok: true, message: completed ? "اكتمل صرف كل المواد — أصبح المشروع جاهزًا للفوترة وتسجيل الدين" : "تم الصرف", completed };
-    },
-  }),
-  createReturn: defineAction({
-    description: "تسجيل مرتجع مواد يُخصم من حساب العميل.",
-    request: z.object({ projectId: z.number().nullable().default(null), clientName: z.string().max(120).default(""), itemName: z.string().trim().min(1).max(200), qty: z.number().positive(), unitPrice: z.number().min(0), notes: z.string().max(500).default("") }),
-    response: z.object({ id: z.number(), total: z.number() }),
-    async handler(ctx, args) {
-      const db = ctx.db;
-      const total = Math.round(args.qty * args.unitPrice * 100) / 100;
-      const [r] = await db.insert(schema.materialReturns).values({ projectId: args.projectId, clientName: args.clientName, itemName: args.itemName, qty: args.qty, unitPrice: args.unitPrice, total, notes: args.notes }).returning({ id: schema.materialReturns.id });
-      // journal: reduce client debt
-      await db.insert(schema.journal).values({ dateStr: todayStr(), description: `مرتجع مواد — ${args.itemName} — ${args.clientName}`, accountCode: "41101001", accountName: "إيرادات المبيعات والمشاريع", debit: total, credit: 0, projectId: args.projectId, refType: "return" });
-      await db.insert(schema.journal).values({ dateStr: todayStr(), description: `مرتجع مواد — ${args.itemName} — ${args.clientName}`, accountCode: "12301", accountName: "العملاء", debit: 0, credit: total, projectId: args.projectId, refType: "return" });
-      ctx.invalidateQueries(); return { id: r!.id, total };
-    },
-  }),
-
-  // ---- Invoices & payments ----
-  listInvoices: defineAction({
-    description: "قائمة الفواتير والسندات.",
-    request: z.object({}),
-    response: z.object({ invoices: z.array(z.object({ id: z.number(), number: z.string(), projectId: z.number().nullable(), clientName: z.string(), subtotal: z.number(), vatAmount: z.number(), total: z.number(), paid: z.number(), status: z.string(), created_at: z.string() })), payments: z.array(z.object({ id: z.number(), clientName: z.string(), amount: z.number(), kind: z.string(), method: z.string(), notes: z.string(), dateStr: z.string() })) }),
-    async handler(ctx) {
-      const db = ctx.db;
-      const invs = await db.select().from(schema.invoices).orderBy(desc(schema.invoices.id));
-      const pays = await db.select().from(schema.payments).orderBy(desc(schema.payments.id));
-      return { invoices: invs.map(r => ({ id: r.id, number: r.number, projectId: r.projectId, clientName: r.clientName, subtotal: r.subtotal, vatAmount: r.vatAmount, total: r.total, paid: r.paid, status: r.status, created_at: fmtDate(r.createdAt) })), payments: pays.map(r => ({ id: r.id, clientName: r.clientName, amount: r.amount, kind: r.kind, method: r.method, notes: r.notes, dateStr: r.dateStr })) };
-    },
-  }),
-  createInvoice: defineAction({
-    description: "إصدار فاتورة من عرض سعر معتمد مع الترحيل المحاسبي التلقائي.",
-    request: z.object({ quotationId: z.number() }),
-    response: z.object({ ok: z.boolean(), message: z.string(), number: z.string() }),
-    async handler(ctx, args) {
-      const db = ctx.db;
-      const [q] = await db.select().from(schema.quotations).where(eq(schema.quotations.id, args.quotationId));
-      if (!q) return { ok: false, message: "عرض السعر غير موجود", number: "" };
-      if (q.status !== "gm_approved") return { ok: false, message: "لا تُصدر الفاتورة إلا بعد اعتماد المدير العام واكتمال صرف المواد", number: "" };
-      const count = await db.select({ c: sql<number>`count(*)` }).from(schema.invoices);
-      const num = `INV-${String(Number(count[0]?.c ?? 0) + 1).padStart(4, "0")}`;
-      await db.insert(schema.invoices).values({ number: num, projectId: q.projectId, quotationId: q.id, clientName: q.clientName, subtotal: q.subtotal, vatAmount: q.vatAmount, total: q.total, paid: 0, status: "unpaid" });
-      await db.update(schema.quotations).set({ status: "invoiced" }).where(eq(schema.quotations.id, q.id));
-      if (q.projectId) await db.update(schema.projects).set({ stage: "invoiced", updatedAt: new Date() }).where(eq(schema.projects.id, q.projectId));
-      const d = todayStr();
-      await db.insert(schema.journal).values({ dateStr: d, description: `فاتورة ${num} — ${q.clientName}`, accountCode: "12301", accountName: "العملاء", debit: q.total, credit: 0, projectId: q.projectId, refType: "invoice" });
-      await db.insert(schema.journal).values({ dateStr: d, description: `فاتورة ${num} — ${q.clientName}`, accountCode: "41101001", accountName: "إيرادات المبيعات والمشاريع", debit: 0, credit: q.subtotal, projectId: q.projectId, refType: "invoice" });
-      await db.insert(schema.journal).values({ dateStr: d, description: `ضريبة فاتورة ${num}`, accountCode: "22106001", accountName: "ضريبة القيمة المضافة المستحقة", debit: 0, credit: q.vatAmount, projectId: q.projectId, refType: "invoice" });
-      if (q.hasMaintenance === 1 && q.maintenanceAmount > 0) {
-        const cCount = await db.select({ c: sql<number>`count(*)` }).from(schema.contracts);
-        await db.insert(schema.contracts).values({ number: `REP01-MNT-${String(Number(cCount[0]?.c ?? 0) + 1).padStart(4, "0")}`, projectId: q.projectId, clientName: q.clientName, title: "عقد صيانة", amount: q.maintenanceAmount, startDate: d, endDate: "", status: "active" });
-      }
-      ctx.invalidateQueries(); return { ok: true, message: `صدرت الفاتورة ${num} ورُحّلت محاسبيًا`, number: num };
-    },
-  }),
-  recordPayment: defineAction({
-    description: "تسجيل دفعة مقدمة أو تحصيل أو مصروف مع الترحيل.",
-    request: z.object({ invoiceId: z.number().nullable().default(null), projectId: z.number().nullable().default(null), clientName: z.string().max(120).default(""), amount: z.number().positive(), kind: z.enum(["advance", "collection", "expense"]).default("collection"), method: z.string().max(40).default("تحويل بنكي"), notes: z.string().max(500).default("") }),
-    response: z.object({ id: z.number() }),
-    async handler(ctx, args) {
-      const db = ctx.db;
-      const [r] = await db.insert(schema.payments).values({ invoiceId: args.invoiceId, projectId: args.projectId, clientName: args.clientName, amount: args.amount, kind: args.kind, method: args.method, notes: args.notes, dateStr: todayStr() }).returning({ id: schema.payments.id });
-      if (args.invoiceId) {
-        const [inv] = await db.select().from(schema.invoices).where(eq(schema.invoices.id, args.invoiceId));
-        if (inv) { const paid = Math.round((inv.paid + args.amount) * 100) / 100; await db.update(schema.invoices).set({ paid, status: paid >= inv.total ? "paid" : "partial" }).where(eq(schema.invoices.id, inv.id)); }
-      }
-      const d = todayStr();
-      if (args.kind === "expense") {
-        await db.insert(schema.journal).values({ dateStr: d, description: args.notes || "سند صرف", accountCode: "31301", accountName: "مصروفات تشغيلية", debit: args.amount, credit: 0, projectId: args.projectId, refType: "payment" });
-        await db.insert(schema.journal).values({ dateStr: d, description: args.notes || "سند صرف", accountCode: "12201001", accountName: "البنك", debit: 0, credit: args.amount, projectId: args.projectId, refType: "payment" });
-      } else {
-        await db.insert(schema.journal).values({ dateStr: d, description: `سند قبض — ${args.clientName}`, accountCode: "12201001", accountName: "البنك", debit: args.amount, credit: 0, projectId: args.projectId, refType: "payment" });
-        await db.insert(schema.journal).values({ dateStr: d, description: `سند قبض — ${args.clientName}`, accountCode: "12301", accountName: "العملاء", debit: 0, credit: args.amount, projectId: args.projectId, refType: "payment" });
-      }
-      ctx.invalidateQueries(); return { id: r!.id };
-    },
-  }),
-
-  // ---- Contracts ----
-  listContracts: defineAction({
-    description: "قائمة العقود.",
-    request: z.object({}),
-    response: z.object({ contracts: z.array(z.object({ id: z.number(), number: z.string(), clientName: z.string(), title: z.string(), amount: z.number(), startDate: z.string(), endDate: z.string(), status: z.string() })) }),
-    async handler(ctx) {
-      const db = ctx.db;
-      const rows = await db.select().from(schema.contracts).orderBy(desc(schema.contracts.id));
-      return { contracts: rows.map(r => ({ id: r.id, number: r.number, clientName: r.clientName, title: r.title, amount: r.amount, startDate: r.startDate, endDate: r.endDate, status: r.status })) };
-    },
-  }),
-
-  // ---- Accounts ----
-  getAccounts: defineAction({
-    description: "دليل الحسابات وميزان المراجعة وكشوف العملاء.",
-    request: z.object({}),
-    response: z.object({
-      accounts: z.array(z.object({ code: z.string(), name: z.string(), type: z.string(), debit: z.number(), credit: z.number(), balance: z.number() })),
-      journal: z.array(z.object({ id: z.number(), dateStr: z.string(), description: z.string(), accountCode: z.string(), accountName: z.string(), debit: z.number(), credit: z.number() })),
-      totalDebit: z.number(), totalCredit: z.number(),
-      clientBalances: z.array(z.object({ clientName: z.string(), invoiced: z.number(), paid: z.number(), returns: z.number(), balance: z.number() })),
+    privileged: PRIV_LOGIN,
+    description:
+      "Signs a user in with username and password against the shared server database and returns a session token.",
+    request: z.object({
+      username: z.string().trim().min(1).max(60),
+      password: z.string().min(1).max(200),
     }),
-    async handler(ctx) {
-      await ensureSeed(ctx);
-      const db = ctx.db;
-      const accs = await db.select().from(schema.accounts).orderBy(asc(schema.accounts.code));
-      const j = await db.select().from(schema.journal).orderBy(desc(schema.journal.id));
-      const accounts = accs.map(a => { const rows = j.filter(x => x.accountCode === a.code); const debit = rows.reduce((s, x) => s + x.debit, 0); const credit = rows.reduce((s, x) => s + x.credit, 0); return { code: a.code, name: a.name, type: a.type, debit: Math.round(debit * 100) / 100, credit: Math.round(credit * 100) / 100, balance: Math.round((debit - credit) * 100) / 100 }; });
-      const invs = await db.select().from(schema.invoices); const pays = await db.select().from(schema.payments); const rets = await db.select().from(schema.materialReturns);
-      const names = [...new Set([...invs.map(i => i.clientName), ...rets.map(r => r.clientName)].filter(Boolean))];
-      const clientBalances = names.map(n => { const invoiced = invs.filter(i => i.clientName === n).reduce((s, i) => s + i.total, 0); const paid = pays.filter(p => p.clientName === n && p.kind !== "expense").reduce((s, p) => s + p.amount, 0); const returns = rets.filter(r => r.clientName === n).reduce((s, r) => s + r.total, 0); return { clientName: n, invoiced: Math.round(invoiced * 100) / 100, paid: Math.round(paid * 100) / 100, returns: Math.round(returns * 100) / 100, balance: Math.round((invoiced - paid - returns) * 100) / 100 }; });
-      return { accounts, journal: j.slice(0, 200).map(r => ({ id: r.id, dateStr: r.dateStr, description: r.description, accountCode: r.accountCode, accountName: r.accountName, debit: r.debit, credit: r.credit })), totalDebit: Math.round(j.reduce((s, x) => s + x.debit, 0) * 100) / 100, totalCredit: Math.round(j.reduce((s, x) => s + x.credit, 0) * 100) / 100, clientBalances };
-    },
-  }),
-  addJournal: defineAction({
-    description: "قيد يومية يدوي متوازن (مدين/دائن).",
-    request: z.object({ description: z.string().trim().min(1).max(300), debitCode: z.string().min(1).max(20), creditCode: z.string().min(1).max(20), amount: z.number().positive() }),
-    response: z.object({ ok: z.boolean() }),
+    response: z.object({ token: z.string(), user: userOutSchema }),
     async handler(ctx, args) {
       const db = ctx.db;
-      const accs = await db.select().from(schema.accounts);
-      const dn = accs.find(a => a.code === args.debitCode)?.name ?? args.debitCode;
-      const cn = accs.find(a => a.code === args.creditCode)?.name ?? args.creditCode;
-      const d = todayStr();
-      await db.insert(schema.journal).values({ dateStr: d, description: args.description, accountCode: args.debitCode, accountName: dn, debit: args.amount, credit: 0, refType: "manual" });
-      await db.insert(schema.journal).values({ dateStr: d, description: args.description, accountCode: args.creditCode, accountName: cn, debit: 0, credit: args.amount, refType: "manual" });
-      ctx.invalidateQueries(); return { ok: true };
+      await ensureSeed(ctx, db);
+      await enforceAdminIntegrity(db);
+      const rows = await db
+        .select()
+        .from(schema.users)
+        .where(eq(schema.users.username, args.username));
+      const user = rows[0];
+      if (!user || !(await verifySecret(args.password, user.passwordHash))) {
+        await audit(db, user?.id ?? null, args.username, "login_failed", "محاولة دخول فاشلة");
+        throw new Error("اسم المستخدم أو كلمة المرور غير صحيحة");
+      }
+      if (!user.active) {
+        await audit(db, user.id, user.username, "login_failed", "حساب موقوف");
+        throw new Error("هذا الحساب موقوف — راجع مدير النظام");
+      }
+      // لا صف جلسة: التوكن الحقيقي (JWT) يحقنه الموزّع api/actions.js
+      // في result.token بعد نجاح الدخول.
+      const token = "";
+      await audit(db, user.id, user.username, "login", "تسجيل دخول ناجح");
+      ctx.invalidateQueries();
+      return { token, user: userOut(user) };
     },
   }),
 
-  // ---- Users / settings / notifications ----
+  logout: defineAction({
+    description: "Signs the current session out and records it in the audit log.",
+    request: z.object({ token: tokenField }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const user = await getAuth(ctx, args.token);
+      await audit(db, user.id, user.username, "logout", "تسجيل خروج");
+      return { ok: true as const };
+    },
+  }),
+
+  me: defineAction({
+    description: "Returns the signed-in user and their unread notification count.",
+    request: z.object({ token: tokenField }),
+    response: z.object({ user: userOutSchema, unread: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const user = await getAuth(ctx, args.token);
+      const notes = await db
+        .select()
+        .from(schema.notifications)
+        .where(eq(schema.notifications.userId, user.id));
+      return {
+        user: userOut(user),
+        unread: notes.filter((n) => !n.read).length,
+      };
+    },
+  }),
+
+  // -------------------------------------------------------------- users
   listUsers: defineAction({
-    description: "قائمة المستخدمين والأدوار.",
-    request: z.object({}),
-    response: z.object({ users: z.array(z.object({ id: z.number(), username: z.string(), name: z.string(), role: z.string(), phone: z.string(), active: z.number() })) }),
-    async handler(ctx) {
-      await ensureSeed(ctx);
-      const db = ctx.db;
-      const rows = await db.select().from(schema.users).orderBy(asc(schema.users.id));
-      return { users: rows.map(r => ({ id: r.id, username: r.username, name: r.name, role: r.role, phone: r.phone, active: r.active })) };
-    },
-  }),
-  saveUser: defineAction({
-    description: "إضافة أو تعديل مستخدم (حساب 1 محمي).",
-    request: z.object({ id: z.number().nullable().default(null), username: z.string().trim().min(1).max(40), password: z.string().max(100).default(""), name: z.string().trim().min(1).max(100), role: z.enum(["admin", "gm", "projects_manager", "technician", "accounts", "storekeeper", "secretariat"]), phone: z.string().max(30).default(""), active: z.boolean().default(true) }),
-    response: z.object({ ok: z.boolean(), message: z.string() }),
+    description: "Lists all user accounts (Users screen permission required).",
+    request: z.object({ token: tokenField }),
+    response: z.object({ users: z.array(userOutSchema) }),
     async handler(ctx, args) {
       const db = ctx.db;
-      if (args.id) {
-        const [old] = await db.select().from(schema.users).where(eq(schema.users.id, args.id));
-        if (old?.username === "1" && (args.username !== "1" || args.role !== "admin")) return { ok: false, message: "حساب مدير النظام (1) محمي: لا يُغيَّر اسمه أو دوره" };
-        const securityChanged = !!args.password || !old || old.role !== args.role || old.username !== args.username || old.active !== (args.active ? 1 : 0);
-        const patch: Record<string, unknown> = { username: args.username, name: args.name, role: args.role, phone: args.phone, active: args.active ? 1 : 0 };
-        if (args.password) patch.passwordHash = hashPassword(args.password);
-        if (securityChanged) patch.rev = (old?.rev ?? 1) + 1;
-        await db.update(schema.users).set(patch as any).where(eq(schema.users.id, args.id));
-      } else {
-        if (!args.password) return { ok: false, message: "كلمة المرور مطلوبة للمستخدم الجديد" };
-        const dup = await db.select().from(schema.users).where(eq(schema.users.username, args.username));
-        if (dup.length > 0) return { ok: false, message: "اسم المستخدم موجود مسبقًا — الأرقام لا تتكرر" };
-        await db.insert(schema.users).values({ username: args.username, passwordHash: hashPassword(args.password), name: args.name, role: args.role, phone: args.phone, active: args.active ? 1 : 0 });
-      }
-      ctx.invalidateQueries(); return { ok: true, message: "تم الحفظ" };
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "users");
+      const rows = await db
+        .select()
+        .from(schema.users)
+        .orderBy(asc(schema.users.id));
+      return { users: rows.map(userOut) };
     },
   }),
+
+  createUser: defineAction({
+    privileged: PRIV_HASH,
+    description:
+      "Creates a user account with a unique username, a hashed password, a role and screen permissions.",
+    request: z.object({
+      token: tokenField,
+      username: z.string().trim().min(1).max(60),
+      password: z.string().min(1).max(200),
+      fullName: z.string().trim().min(1).max(120),
+      role: roleEnum,
+      phone: z.string().max(30).default(""),
+      permissions: z.array(permEnum).max(18),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "users");
+      if (caller.role !== "admin") {
+        if (args.role === "admin") {
+          await audit(db, caller.id, caller.username, "create_user_denied", "محاولة تعيين دور مدير النظام");
+          throw new Error("لا يمكنك تعيين دور مدير النظام");
+        }
+        if (args.permissions.includes("audit")) {
+          await audit(db, caller.id, caller.username, "create_user_denied", "محاولة منح صلاحية التقارير الرقابية");
+          throw new Error("صلاحية التقارير الرقابية يمنحها مدير النظام فقط");
+        }
+      }
+      const existing = await db
+        .select()
+        .from(schema.users)
+        .where(eq(schema.users.username, args.username));
+      if (existing[0]) {
+        throw new Error("اسم المستخدم مستخدم مسبقًا — اختر اسمًا آخر");
+      }
+      const inserted = await db
+        .insert(schema.users)
+        .values({
+          username: args.username,
+          passwordHash: await hashSecret(args.password),
+          fullName: args.fullName,
+          role: args.role,
+          phone: args.phone,
+          permissions: JSON.stringify(args.permissions),
+          active: true,
+          rev: 1,
+        })
+        .returning({ id: schema.users.id });
+      const row = inserted[0];
+      if (!row) throw new Error("تعذّر إنشاء المستخدم");
+      await audit(db, caller.id, caller.username, "create_user", `إنشاء مستخدم: ${args.username} (${args.fullName})`);
+      ctx.invalidateQueries();
+      return { id: row.id };
+    },
+  }),
+
+  updateUser: defineAction({
+    privileged: PRIV_HASH,
+    description:
+      "Edits a user account; any edit bumps the user's rev and revokes their existing sessions.",
+    request: z.object({
+      token: tokenField,
+      id: z.number().int().positive(),
+      fullName: z.string().trim().min(1).max(120),
+      role: roleEnum,
+      phone: z.string().max(30).default(""),
+      permissions: z.array(permEnum).max(18),
+      active: z.boolean(),
+      password: z.string().max(200).optional(),
+    }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "users");
+      const rows = await db
+        .select()
+        .from(schema.users)
+        .where(eq(schema.users.id, args.id));
+      const target = rows[0];
+      if (!target) throw new Error("المستخدم غير موجود");
+      if (target.username === "1") {
+        // Account "1" is protected: only the admin himself may change its
+        // password; name, role, permissions and active state never change.
+        if (caller.role !== "admin") {
+          throw new Error("حساب مدير النظام (1) محمي ولا يمكن تعديله");
+        }
+        if (!args.password || args.password.length === 0) {
+          throw new Error("لحساب مدير النظام يمكن تغيير كلمة المرور فقط");
+        }
+        await db
+          .update(schema.users)
+          .set({ passwordHash: await hashSecret(args.password), rev: target.rev + 1 })
+          .where(eq(schema.users.id, args.id));
+        await audit(db, caller.id, caller.username, "update_user", "تغيير كلمة مرور مدير النظام");
+        ctx.invalidateQueries();
+        return { ok: true as const };
+      }
+      if (caller.role !== "admin") {
+        if (args.role === "admin") {
+          await audit(db, caller.id, caller.username, "update_user_denied", `محاولة تعيين دور مدير النظام للمستخدم ${target.username}`);
+          throw new Error("لا يمكنك تعيين دور مدير النظام");
+        }
+        if (args.permissions.includes("audit") && !permsOf(target).includes("audit")) {
+          await audit(db, caller.id, caller.username, "update_user_denied", `محاولة منح الرقابية للمستخدم ${target.username}`);
+          throw new Error("صلاحية التقارير الرقابية يمنحها مدير النظام فقط");
+        }
+      }
+      const patch: Partial<typeof schema.users.$inferInsert> = {
+        fullName: args.fullName,
+        role: args.role,
+        phone: args.phone,
+        permissions: JSON.stringify(args.permissions),
+        active: args.active,
+        rev: target.rev + 1,
+      };
+      if (args.password && args.password.length > 0) {
+        patch.passwordHash = await hashSecret(args.password);
+      }
+      await db.update(schema.users).set(patch).where(eq(schema.users.id, args.id));
+      await audit(db, caller.id, caller.username, "update_user", `تعديل مستخدم: ${target.username}`);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
   deleteUser: defineAction({
-    description: "حذف مستخدم (حساب 1 محمي من الحذف).",
-    request: z.object({ id: z.number() }),
-    response: z.object({ ok: z.boolean(), message: z.string() }),
-    async handler(ctx, args) {
+    description:
+      "Deletes a user account permanently (system admin only; account 1 and users with assigned tasks are protected).",
+    request: z.object({ token: tokenField, id: z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
       const db = ctx.db;
-      const [u] = await db.select().from(schema.users).where(eq(schema.users.id, args.id));
-      if (!u) return { ok: false, message: "غير موجود" };
-      if (u.username === "1") return { ok: false, message: "حساب مدير النظام محمي ولا يُحذف" };
-      await db.delete(schema.users).where(eq(schema.users.id, args.id));
-      ctx.invalidateQueries(); return { ok: true, message: "تم الحذف" };
-    },
-  }),
-  listNotifications: defineAction({
-    description: "الإشعارات حسب الدور.",
-    request: z.object({}),
-    response: z.object({ notifications: z.array(z.object({ id: z.number(), title: z.string(), body: z.string(), targetRole: z.string(), created_at: z.string() })) }),
-    async handler(ctx) {
-      const db = ctx.db;
-      const rows = await db.select().from(schema.notifications).orderBy(desc(schema.notifications.id)).limit(100);
-      return { notifications: rows.map(r => ({ id: r.id, title: r.title, body: r.body, targetRole: r.targetRole, created_at: fmtDate(r.createdAt) })) };
-    },
-  }),
-  updateSettings: defineAction({
-    description: "حفظ إعدادات الشركة والنظام.",
-    request: z.object({ values: z.record(z.string(), z.string()) }),
-    response: z.object({ ok: z.boolean() }),
-    async handler(ctx, args) {
-      const db = ctx.db;
-      for (const [key, value] of Object.entries(args.values)) {
-        const [ex] = await db.select().from(schema.settings).where(eq(schema.settings.key, key));
-        if (ex) await db.update(schema.settings).set({ value }).where(eq(schema.settings.key, key)); else await db.insert(schema.settings).values({ key, value });
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "users");
+      const rows = await db
+        .select()
+        .from(schema.users)
+        .where(eq(schema.users.id, args.id));
+      const target = rows[0];
+      if (!target) throw new Error("المستخدم غير موجود");
+      if (target.username === "1") {
+        throw new Error("حساب مدير النظام (1) محمي ولا يمكن حذفه");
       }
-      ctx.invalidateQueries(); return { ok: true };
+      if (caller.role !== "admin") {
+        await audit(db, caller.id, caller.username, "delete_user_denied", `محاولة حذف المستخدم ${target.username}`);
+        throw new Error("حذف المستخدمين من صلاحية مدير النظام فقط");
+      }
+      const tasks = await db
+        .select()
+        .from(schema.assignments)
+        .where(eq(schema.assignments.technicianId, args.id));
+      if (tasks.length > 0) {
+        throw new Error("لا يمكن حذف مستخدم لديه مهام مسندة — أوقفه بدلًا من حذفه");
+      }
+      await db.delete(schema.users).where(eq(schema.users.id, args.id));
+      await audit(db, caller.id, caller.username, "delete_user", `حذف مستخدم: ${target.username}`);
+      ctx.invalidateQueries();
+      return { ok: true as const };
     },
   }),
-  resetSystem: defineAction({
-    description: "تصفير النظام بكود التهيئة: حذف كل البيانات التشغيلية مع إبقاء مدير النظام.",
-    request: z.object({ code: z.string().min(1).max(20) }),
-    response: z.object({ ok: z.boolean(), message: z.string() }),
+
+  // -------------------------------------------------------------- settings
+  getSettings: defineAction({
+    privileged: PRIV_HASH,
+    description: "Returns the company settings used across screens and print templates.",
+    request: z.object({ token: tokenField }),
+    response: z.object({
+      companyName: z.string(),
+      ownerName: z.string(),
+      ownerPhone: z.string(),
+      taxNumber: z.string(),
+      crNumber: z.string(),
+      city: z.string(),
+      district: z.string(),
+      street: z.string(),
+      building: z.string(),
+      postalCode: z.string(),
+      subNumber: z.string(),
+      currency: z.string(),
+      taxRate: z.number(),
+      openingBank: z.number(),
+      openingCash: z.number(),
+    }),
     async handler(ctx, args) {
       const db = ctx.db;
-      const [st] = await db.select().from(schema.settings).where(eq(schema.settings.key, "setup_code"));
-      if ((st?.value ?? "1805") !== args.code) return { ok: false, message: "كود التهيئة غير صحيح" };
-      await db.delete(schema.projects); await db.delete(schema.clients); await db.delete(schema.quotations); await db.delete(schema.quotationItems);
-      await db.delete(schema.materialIssues); await db.delete(schema.materialReturns); await db.delete(schema.invoices); await db.delete(schema.payments);
-      await db.delete(schema.contracts); await db.delete(schema.journal); await db.delete(schema.visits); await db.delete(schema.notifications);
-      ctx.invalidateQueries(); return { ok: true, message: "تم تصفير النظام" };
+      await getAuth(ctx, args.token);
+      await ensureSeed(ctx, db);
+      const rows = await db
+        .select()
+        .from(schema.settings)
+        .where(eq(schema.settings.id, 1));
+      const s = rows[0];
+      if (!s) throw new Error("الإعدادات غير موجودة");
+      return {
+        companyName: s.companyName,
+        ownerName: s.ownerName,
+        ownerPhone: s.ownerPhone,
+        taxNumber: s.taxNumber,
+        crNumber: s.crNumber,
+        city: s.city,
+        district: s.district,
+        street: s.street,
+        building: s.building,
+        postalCode: s.postalCode,
+        subNumber: s.subNumber,
+        currency: s.currency,
+        taxRate: s.taxRate,
+        openingBank: s.openingBank,
+        openingCash: s.openingCash,
+      };
+    },
+  }),
+
+  verifySetupCode: defineAction({
+    privileged: PRIV_VERIFY,
+    description: "Checks the system-setup code (default 1805) before opening system setup.",
+    request: z.object({ token: tokenField, code: z.string().min(1).max(40) }),
+    response: z.object({ valid: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "settings");
+      const rows = await db
+        .select()
+        .from(schema.settings)
+        .where(eq(schema.settings.id, 1));
+      const s = rows[0];
+      const valid = s ? await verifySecret(args.code, s.setupCodeHash) : false;
+      if (!valid) {
+        await audit(db, caller.id, caller.username, "setup_code_failed", "رمز تهيئة غير صحيح");
+      }
+      return { valid };
+    },
+  }),
+
+  updateSettings: defineAction({
+    privileged: PRIV_VERIFY,
+    description:
+      "Saves company data, tax rate and opening balances — requires the system-setup code.",
+    request: z.object({
+      token: tokenField,
+      code: z.string().min(1).max(40),
+      companyName: z.string().trim().min(1).max(160),
+      ownerName: z.string().max(120).default(""),
+      ownerPhone: z.string().max(30).default(""),
+      taxNumber: z.string().max(40).default(""),
+      crNumber: z.string().max(40).default(""),
+      city: z.string().max(80).default(""),
+      district: z.string().max(80).default(""),
+      street: z.string().max(120).default(""),
+      building: z.string().max(40).default(""),
+      postalCode: z.string().max(20).default(""),
+      subNumber: z.string().max(20).default(""),
+      currency: z.string().max(20).default("ر.س"),
+      taxRate: z.number().min(0).max(100),
+      openingBank: z.number().min(0),
+      openingCash: z.number().min(0),
+    }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "settings");
+      const rows = await db
+        .select()
+        .from(schema.settings)
+        .where(eq(schema.settings.id, 1));
+      const s = rows[0];
+      if (!s || !(await verifySecret(args.code, s.setupCodeHash))) {
+        await audit(db, caller.id, caller.username, "setup_code_failed", "محاولة حفظ إعدادات برمز خاطئ");
+        throw new Error("رمز تهيئة النظام غير صحيح");
+      }
+      await db
+        .update(schema.settings)
+        .set({
+          companyName: args.companyName,
+          ownerName: args.ownerName,
+          ownerPhone: args.ownerPhone,
+          taxNumber: args.taxNumber,
+          crNumber: args.crNumber,
+          city: args.city,
+          district: args.district,
+          street: args.street,
+          building: args.building,
+          postalCode: args.postalCode,
+          subNumber: args.subNumber,
+          currency: args.currency,
+          taxRate: args.taxRate,
+          openingBank: args.openingBank,
+          openingCash: args.openingCash,
+        })
+        .where(eq(schema.settings.id, 1));
+      await audit(db, caller.id, caller.username, "update_settings", "حفظ بيانات تهيئة النظام");
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  changeSetupCode: defineAction({
+    privileged: PRIV_HASH_VERIFY,
+    description: "Changes the system-setup code after verifying the current one.",
+    request: z.object({
+      token: tokenField,
+      currentCode: z.string().min(1).max(40),
+      newCode: z.string().trim().min(4).max(40),
+    }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "settings");
+      const rows = await db
+        .select()
+        .from(schema.settings)
+        .where(eq(schema.settings.id, 1));
+      const s = rows[0];
+      if (!s || !(await verifySecret(args.currentCode, s.setupCodeHash))) {
+        throw new Error("الرمز الحالي غير صحيح");
+      }
+      await db
+        .update(schema.settings)
+        .set({ setupCodeHash: await hashSecret(args.newCode) })
+        .where(eq(schema.settings.id, 1));
+      await audit(db, caller.id, caller.username, "change_setup_code", "تغيير رمز تهيئة النظام");
+      return { ok: true as const };
+    },
+  }),
+
+  // -------------------------------------------------------------- clients
+  listClients: defineAction({
+    description: "Lists all clients.",
+    request: z.object({ token: tokenField }),
+    response: z.object({
+      clients: z.array(
+        z.object({
+          id: z.number(),
+          name: z.string(),
+          phone: z.string(),
+          taxNumber: z.string(),
+          address: z.string(),
+          openingBalance: z.number(),
+          createdAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["projects", "clients", "reports", "finance_approval", "accounts", "quotations"]);
+      const rows = await db
+        .select()
+        .from(schema.clients)
+        .orderBy(asc(schema.clients.name));
+      return {
+        clients: rows.map((c) => ({
+          id: c.id,
+          name: c.name,
+          phone: c.phone,
+          taxNumber: c.taxNumber,
+          address: c.address,
+          openingBalance: c.openingBalance,
+          createdAt: c.createdAt.toISOString(),
+        })),
+      };
+    },
+  }),
+
+  createClient: defineAction({
+    description: "Registers a new client in Projects management.",
+    request: z.object({
+      token: tokenField,
+      name: z.string().trim().min(1).max(160),
+      phone: z.string().max(30).default(""),
+      taxNumber: z.string().max(40).default(""),
+      address: z.string().max(300).default(""),
+      openingBalance: z.number().default(0),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["projects", "clients"]);
+      const inserted = await db
+        .insert(schema.clients)
+        .values({
+          name: args.name,
+          phone: args.phone,
+          taxNumber: args.taxNumber,
+          address: args.address,
+          openingBalance: args.openingBalance,
+        })
+        .returning({ id: schema.clients.id });
+      const row = inserted[0];
+      if (!row) throw new Error("تعذّر إنشاء العميل");
+      await audit(db, caller.id, caller.username, "create_client", `عميل جديد: ${args.name}`);
+      ctx.invalidateQueries();
+      return { id: row.id };
+    },
+  }),
+
+  updateClient: defineAction({
+    description: "Edits a client's data, including the opening balance.",
+    request: z.object({
+      token: tokenField,
+      id: z.number().int().positive(),
+      name: z.string().trim().min(1).max(160),
+      phone: z.string().max(30).default(""),
+      taxNumber: z.string().max(40).default(""),
+      address: z.string().max(300).default(""),
+      openingBalance: z.number().default(0),
+    }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["projects", "clients", "finance_approval", "accounts"]);
+      await db
+        .update(schema.clients)
+        .set({
+          name: args.name,
+          phone: args.phone,
+          taxNumber: args.taxNumber,
+          address: args.address,
+          openingBalance: args.openingBalance,
+        })
+        .where(eq(schema.clients.id, args.id));
+      await audit(db, caller.id, caller.username, "update_client", `تعديل عميل: ${args.name}`);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  deleteClient: defineAction({
+    description: "Deletes a client that has no projects yet (delete protection).",
+    request: z.object({ token: tokenField, id: z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["projects", "clients"]);
+      const linked = await db
+        .select()
+        .from(schema.projects)
+        .where(eq(schema.projects.clientId, args.id));
+      if (linked.length > 0) {
+        throw new Error("لا يمكن حذف عميل لديه مشاريع مسجلة");
+      }
+      await db.delete(schema.clients).where(eq(schema.clients.id, args.id));
+      await audit(db, caller.id, caller.username, "delete_client", `حذف عميل رقم ${args.id}`);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  // -------------------------------------------------------------- projects
+  listProjects: defineAction({
+    description:
+      "Lists projects with their client, assigned technicians and acceptance state.",
+    request: z.object({ token: tokenField }),
+    response: z.object({
+      projects: z.array(
+        z.object({
+          id: z.number(),
+          serial: z.string(),
+          clientId: z.number(),
+          clientName: z.string(),
+          clientPhone: z.string(),
+          type: z.string(),
+          address: z.string(),
+          description: z.string(),
+          status: z.string(),
+          siteReport: z.string(),
+          inspectionReason: z.string(),
+          decidedByName: z.string(),
+          decidedAt: z.string().nullable(),
+          createdAt: z.string(),
+          assignments: z.array(
+            z.object({
+              id: z.number(),
+              technicianId: z.number(),
+              technicianName: z.string(),
+              technicianPhone: z.string(),
+              acceptedAt: z.string().nullable(),
+              acceptedName: z.string(),
+            }),
+          ),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["projects", "quotations", "dashboard"]);
+      const projectRows = await db
+        .select()
+        .from(schema.projects)
+        .orderBy(desc(schema.projects.id));
+      const clientRows = await db.select().from(schema.clients);
+      const userRows = await db.select().from(schema.users);
+      const assignmentRows = await db.select().from(schema.assignments);
+      const clientById = new Map(clientRows.map((c) => [c.id, c]));
+      const userById = new Map(userRows.map((u) => [u.id, u]));
+      return {
+        projects: projectRows.map((p) => {
+          const client = clientById.get(p.clientId);
+          return {
+            id: p.id,
+            serial: p.serial,
+            clientId: p.clientId,
+            clientName: client?.name ?? "—",
+            clientPhone: client?.phone ?? "",
+            type: p.type,
+            address: p.address,
+            description: p.description,
+            status: p.status,
+            siteReport: p.siteReport,
+            inspectionReason: p.inspectionReason,
+            decidedByName: p.decidedByName,
+            decidedAt: p.decidedAt ? p.decidedAt.toISOString() : null,
+            createdAt: p.createdAt.toISOString(),
+            assignments: assignmentRows
+              .filter((a) => a.projectId === p.id)
+              .map((a) => {
+                const tech = userById.get(a.technicianId);
+                return {
+                  id: a.id,
+                  technicianId: a.technicianId,
+                  technicianName: tech?.fullName ?? "—",
+                  technicianPhone: tech?.phone ?? "",
+                  acceptedAt: a.acceptedAt ? a.acceptedAt.toISOString() : null,
+                  acceptedName: a.acceptedName,
+                };
+              }),
+          };
+        }),
+      };
+    },
+  }),
+
+  createProject: defineAction({
+    description: "Creates a project for a client with an automatic non-repeating serial (P-0001).",
+    request: z.object({
+      token: tokenField,
+      clientId: z.number().int().positive(),
+      type: z.string().trim().min(1).max(120),
+      address: z.string().max(300).default(""),
+      description: z.string().max(1000).default(""),
+      serial: z.string().trim().max(30).optional(),
+    }),
+    response: z.object({ id: z.number(), serial: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "projects");
+      const clientRows = await db
+        .select()
+        .from(schema.clients)
+        .where(eq(schema.clients.id, args.clientId));
+      if (!clientRows[0]) throw new Error("العميل غير موجود");
+      let serial = args.serial?.trim() ?? "";
+      if (serial) {
+        const used = await db
+          .select()
+          .from(schema.projects)
+          .where(eq(schema.projects.serial, serial));
+        if (used[0]) throw new Error("رقم المشروع مستخدم مسبقًا — الأرقام لا تتكرر");
+      } else {
+        serial = await nextSerial(db, "P", "P", async (s) => {
+          const used = await db
+            .select()
+            .from(schema.projects)
+            .where(eq(schema.projects.serial, s));
+          return !!used[0];
+        });
+      }
+      const inserted = await db
+        .insert(schema.projects)
+        .values({
+          serial,
+          clientId: args.clientId,
+          type: args.type,
+          address: args.address,
+          description: args.description,
+          status: "new",
+          createdBy: caller.id,
+        })
+        .returning({ id: schema.projects.id });
+      const row = inserted[0];
+      if (!row) throw new Error("تعذّر إنشاء المشروع");
+      await audit(db, caller.id, caller.username, "create_project", `مشروع جديد ${serial} للعميل ${clientRows[0].name}`);
+      ctx.invalidateQueries();
+      return { id: row.id, serial };
+    },
+  }),
+
+  updateProject: defineAction({
+    description: "Edits a project's type, address, description or serial (serial must stay unique).",
+    request: z.object({
+      token: tokenField,
+      id: z.number().int().positive(),
+      type: z.string().trim().min(1).max(120),
+      address: z.string().max(300).default(""),
+      description: z.string().max(1000).default(""),
+      serial: z.string().trim().min(1).max(30),
+    }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "projects");
+      const rows = await db
+        .select()
+        .from(schema.projects)
+        .where(eq(schema.projects.id, args.id));
+      const project = rows[0];
+      if (!project) throw new Error("المشروع غير موجود");
+      if (args.serial !== project.serial) {
+        const used = await db
+          .select()
+          .from(schema.projects)
+          .where(eq(schema.projects.serial, args.serial));
+        if (used[0]) throw new Error("رقم المشروع مستخدم مسبقًا — الأرقام لا تتكرر");
+      }
+      await db
+        .update(schema.projects)
+        .set({
+          type: args.type,
+          address: args.address,
+          description: args.description,
+          serial: args.serial,
+        })
+        .where(eq(schema.projects.id, args.id));
+      await audit(db, caller.id, caller.username, "update_project", `تعديل مشروع ${args.serial}`);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  deleteProject: defineAction({
+    description:
+      "Deletes a project only when no work has been done on it (no assignments, media or quotations).",
+    request: z.object({ token: tokenField, id: z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "projects");
+      const [asg, media, quotes] = await Promise.all([
+        db.select().from(schema.assignments).where(eq(schema.assignments.projectId, args.id)),
+        db.select().from(schema.siteMedia).where(eq(schema.siteMedia.projectId, args.id)),
+        db.select().from(schema.quotations).where(eq(schema.quotations.projectId, args.id)),
+      ]);
+      if (asg.length > 0 || media.length > 0 || quotes.length > 0) {
+        throw new Error("لا يمكن حذف مشروع تم العمل عليه (إسناد/معاينة/عروض أسعار)");
+      }
+      await db.delete(schema.projects).where(eq(schema.projects.id, args.id));
+      await audit(db, caller.id, caller.username, "delete_project", `حذف مشروع رقم ${args.id}`);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  assignTechnicians: defineAction({
+    description:
+      "Assigns technicians to a project and notifies each of them in-system with the address, client name, phone and required work.",
+    request: z.object({
+      token: tokenField,
+      projectId: z.number().int().positive(),
+      technicianIds: z.array(z.number().int().positive()).min(1).max(20),
+    }),
+    response: z.object({ assigned: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "projects");
+      const projectRows = await db
+        .select()
+        .from(schema.projects)
+        .where(eq(schema.projects.id, args.projectId));
+      const project = projectRows[0];
+      if (!project) throw new Error("المشروع غير موجود");
+      const clientRows = await db
+        .select()
+        .from(schema.clients)
+        .where(eq(schema.clients.id, project.clientId));
+      const client = clientRows[0];
+      const existing = await db
+        .select()
+        .from(schema.assignments)
+        .where(eq(schema.assignments.projectId, args.projectId));
+      const already = new Set(existing.map((a) => a.technicianId));
+      let assigned = 0;
+      for (const techId of args.technicianIds) {
+        if (already.has(techId)) continue;
+        const techRows = await db
+          .select()
+          .from(schema.users)
+          .where(eq(schema.users.id, techId));
+        const tech = techRows[0];
+        if (!tech || !tech.active) continue;
+        await db.insert(schema.assignments).values({
+          projectId: args.projectId,
+          technicianId: techId,
+        });
+        await notifyUsers(
+          db,
+          [techId],
+          "مهمة جديدة",
+          `مشروع ${project.serial} — العميل: ${client?.name ?? ""} (${client?.phone ?? ""}) — العنوان: ${project.address || client?.address || ""} — العمل المطلوب: ${project.type}${project.description ? ` — ${project.description}` : ""}`,
+        );
+        assigned += 1;
+      }
+      if (assigned === 0) {
+        throw new Error("الفنيون المحددون مسندون لهذا المشروع مسبقًا");
+      }
+      if (project.status === "new" || project.status === "inspection_rejected") {
+        await db
+          .update(schema.projects)
+          .set({ status: "assigned" })
+          .where(eq(schema.projects.id, args.projectId));
+      }
+      await audit(db, caller.id, caller.username, "assign_technicians", `إسناد ${assigned} فني للمشروع ${project.serial}`);
+      ctx.invalidateQueries();
+      return { assigned };
+    },
+  }),
+
+  removeAssignment: defineAction({
+    description: "Removes a technician assignment that has not been accepted yet.",
+    request: z.object({ token: tokenField, assignmentId: z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "projects");
+      const rows = await db
+        .select()
+        .from(schema.assignments)
+        .where(eq(schema.assignments.id, args.assignmentId));
+      const assignment = rows[0];
+      if (!assignment) throw new Error("الإسناد غير موجود");
+      if (assignment.acceptedAt) {
+        throw new Error("لا يمكن إزالة إسناد اعتمده الفني");
+      }
+      await db
+        .delete(schema.assignments)
+        .where(eq(schema.assignments.id, args.assignmentId));
+      await audit(db, caller.id, caller.username, "remove_assignment", `إزالة إسناد رقم ${args.assignmentId}`);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  listTechnicians: defineAction({
+    description: "Lists active users who can be assigned to projects (technicians).",
+    request: z.object({ token: tokenField }),
+    response: z.object({
+      technicians: z.array(
+        z.object({
+          id: z.number(),
+          fullName: z.string(),
+          phone: z.string(),
+          role: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["projects", "my_tasks"]);
+      const rows = await db.select().from(schema.users);
+      return {
+        technicians: rows
+          .filter((u) => u.active && permsOf(u).includes("my_tasks"))
+          .map((u) => ({
+            id: u.id,
+            fullName: u.fullName,
+            phone: u.phone,
+            role: u.role,
+          })),
+      };
+    },
+  }),
+
+  // -------------------------------------------------------------- my tasks
+  listMyTasks: defineAction({
+    description:
+      "Lists the signed-in technician's assignments (or all assignments for projects managers) with project and client details.",
+    request: z.object({ token: tokenField }),
+    response: z.object({
+      tasks: z.array(
+        z.object({
+          assignmentId: z.number(),
+          projectId: z.number(),
+          serial: z.string(),
+          type: z.string(),
+          address: z.string(),
+          description: z.string(),
+          status: z.string(),
+          clientName: z.string(),
+          clientPhone: z.string(),
+          clientAddress: z.string(),
+          technicianId: z.number(),
+          technicianName: z.string(),
+          acceptedAt: z.string().nullable(),
+          acceptedName: z.string(),
+          mediaCount: z.number(),
+          siteReport: z.string(),
+          createdAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "my_tasks");
+      const seeAll =
+        caller.role === "admin" || permsOf(caller).includes("projects");
+      const assignmentRows = await db
+        .select()
+        .from(schema.assignments)
+        .orderBy(desc(schema.assignments.id));
+      const projectRows = await db.select().from(schema.projects);
+      const clientRows = await db.select().from(schema.clients);
+      const userRows = await db.select().from(schema.users);
+      const mediaRows = await db.select().from(schema.siteMedia);
+      const projectById = new Map(projectRows.map((p) => [p.id, p]));
+      const clientById = new Map(clientRows.map((c) => [c.id, c]));
+      const userById = new Map(userRows.map((u) => [u.id, u]));
+      const tasks = assignmentRows
+        .filter((a) => seeAll || a.technicianId === caller.id)
+        .flatMap((a) => {
+          const project = projectById.get(a.projectId);
+          if (!project) return [];
+          const client = clientById.get(project.clientId);
+          return [
+            {
+              assignmentId: a.id,
+              projectId: project.id,
+              serial: project.serial,
+              type: project.type,
+              address: project.address,
+              description: project.description,
+              status: project.status,
+              clientName: client?.name ?? "—",
+              clientPhone: client?.phone ?? "",
+              clientAddress: client?.address ?? "",
+              technicianId: a.technicianId,
+              technicianName: userById.get(a.technicianId)?.fullName ?? "—",
+              acceptedAt: a.acceptedAt ? a.acceptedAt.toISOString() : null,
+              acceptedName: a.acceptedName,
+              mediaCount: mediaRows.filter((m) => m.projectId === project.id).length,
+              siteReport: project.siteReport,
+              createdAt: a.createdAt.toISOString(),
+            },
+          ];
+        });
+      return { tasks };
+    },
+  }),
+
+  acceptTask: defineAction({
+    description:
+      "The assigned technician accepts a task with their own login; acceptance is recorded with name and time.",
+    request: z.object({ token: tokenField, assignmentId: z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "my_tasks");
+      const rows = await db
+        .select()
+        .from(schema.assignments)
+        .where(eq(schema.assignments.id, args.assignmentId));
+      const assignment = rows[0];
+      if (!assignment) throw new Error("المهمة غير موجودة");
+      if (assignment.technicianId !== caller.id) {
+        throw new Error("اعتماد المهمة يكون من الفني المسندة إليه فقط");
+      }
+      if (assignment.acceptedAt) {
+        throw new Error("هذه المهمة معتمدة مسبقًا");
+      }
+      await db
+        .update(schema.assignments)
+        .set({ acceptedAt: new Date(), acceptedName: caller.fullName })
+        .where(eq(schema.assignments.id, args.assignmentId));
+      const projectRows = await db
+        .select()
+        .from(schema.projects)
+        .where(eq(schema.projects.id, assignment.projectId));
+      await notifyByPermission(
+        db,
+        "projects",
+        "اعتمد الفني المهمة",
+        `اعتمد ${caller.fullName} مهمة المشروع ${projectRows[0]?.serial ?? ""}`,
+        caller.id,
+      );
+      await audit(db, caller.id, caller.username, "accept_task", `اعتماد مهمة المشروع ${projectRows[0]?.serial ?? args.assignmentId}`);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  uploadSiteMedia: defineAction({
+    privileged: [],
+    description:
+      "Uploads a site photo or video from the technician's phone into server blob storage.",
+    request: z.object({
+      token: tokenField,
+      projectId: z.number().int().positive(),
+      kind: z.enum(["photo", "video"]),
+      fileName: z.string().max(200).default(""),
+      mimeType: z.string().max(100).default(""),
+      dataBase64: z.string().min(1).max(30_000_000),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["my_tasks", "projects"]);
+      if (!permsOf(caller).includes("projects") && caller.role !== "admin") {
+        const mine = await db
+          .select()
+          .from(schema.assignments)
+          .where(
+            and(
+              eq(schema.assignments.projectId, args.projectId),
+              eq(schema.assignments.technicianId, caller.id),
+            ),
+          );
+        if (!mine[0]) throw new Error("يمكنك رفع وسائط لمشاريع مسندة إليك فقط");
+      }
+      const bytes = Buffer.from(args.dataBase64, "base64");
+      if (bytes.length === 0) throw new Error("الملف فارغ");
+      if (bytes.length > 20 * 1024 * 1024) {
+        throw new Error("حجم الملف يتجاوز 20 ميجابايت");
+      }
+      const rand = randomBytes(6).toString("hex");
+      // لا مخزن blobs على Vercel: يُحفظ الملف نفسه كـ data URL في blob_key،
+      // وlistSiteMedia يعيد هذا الرابط مباشرة للعرض.
+      const key = `data:${args.mimeType || (args.kind === "photo" ? "image/jpeg" : "video/mp4")};base64,${args.dataBase64}`;
+      const inserted = await db
+        .insert(schema.siteMedia)
+        .values({
+          projectId: args.projectId,
+          blobKey: key,
+          kind: args.kind,
+          fileName: args.fileName,
+          mimeType: args.mimeType,
+          uploadedBy: caller.id,
+          uploadedByName: caller.fullName,
+        })
+        .returning({ id: schema.siteMedia.id });
+      const row = inserted[0];
+      if (!row) throw new Error("تعذّر حفظ الملف");
+      await audit(db, caller.id, caller.username, "upload_media", `رفع ${args.kind === "photo" ? "صورة" : "فيديو"} موقع للمشروع ${args.projectId}`);
+      ctx.invalidateQueries();
+      return { id: row.id };
+    },
+  }),
+
+  listSiteMedia: defineAction({
+    description: "Lists a project's site photos and videos with viewable URLs.",
+    request: z.object({ token: tokenField, projectId: z.number().int().positive() }),
+    response: z.object({
+      media: z.array(
+        z.object({
+          id: z.number(),
+          kind: z.string(),
+          fileName: z.string(),
+          mimeType: z.string(),
+          url: z.string(),
+          uploadedByName: z.string(),
+          uploadedBy: z.number(),
+          createdAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["my_tasks", "projects", "quotations"]);
+      const rows = await db
+        .select()
+        .from(schema.siteMedia)
+        .where(eq(schema.siteMedia.projectId, args.projectId))
+        .orderBy(asc(schema.siteMedia.id));
+      const media = [];
+      for (const m of rows) {
+        media.push({
+          id: m.id,
+          kind: m.kind,
+          fileName: m.fileName,
+          mimeType: m.mimeType,
+          url: m.blobKey,
+          uploadedByName: m.uploadedByName,
+          uploadedBy: m.uploadedBy,
+          createdAt: m.createdAt.toISOString(),
+        });
+      }
+      return { media };
+    },
+  }),
+
+  deleteSiteMedia: defineAction({
+    description: "Deletes one site photo or video (uploader or projects manager).",
+    request: z.object({ token: tokenField, mediaId: z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      const rows = await db
+        .select()
+        .from(schema.siteMedia)
+        .where(eq(schema.siteMedia.id, args.mediaId));
+      const media = rows[0];
+      if (!media) throw new Error("الملف غير موجود");
+      if (
+        media.uploadedBy !== caller.id &&
+        !permsOf(caller).includes("projects") &&
+        caller.role !== "admin"
+      ) {
+        throw new Error("لا يمكنك حذف ملف رفعه غيرك");
+      }
+      await db.delete(schema.siteMedia).where(eq(schema.siteMedia.id, args.mediaId));
+      await audit(db, caller.id, caller.username, "delete_media", `حذف ملف موقع رقم ${args.mediaId}`);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  submitSiteReport: defineAction({
+    description:
+      "Submits the site inspection report to the projects manager; requires at least one uploaded photo or video.",
+    request: z.object({
+      token: tokenField,
+      projectId: z.number().int().positive(),
+      report: z.string().trim().min(1).max(2000),
+    }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "my_tasks");
+      const projectRows = await db
+        .select()
+        .from(schema.projects)
+        .where(eq(schema.projects.id, args.projectId));
+      const project = projectRows[0];
+      if (!project) throw new Error("المشروع غير موجود");
+      if (!permsOf(caller).includes("projects") && caller.role !== "admin") {
+        const mine = await db
+          .select()
+          .from(schema.assignments)
+          .where(
+            and(
+              eq(schema.assignments.projectId, args.projectId),
+              eq(schema.assignments.technicianId, caller.id),
+            ),
+          );
+        if (!mine[0]) throw new Error("يمكنك إرسال تقارير لمشاريع مسندة إليك فقط");
+      }
+      const media = await db
+        .select()
+        .from(schema.siteMedia)
+        .where(eq(schema.siteMedia.projectId, args.projectId));
+      if (media.length === 0) {
+        throw new Error("ارفع صورة واحدة على الأقل من الموقع قبل إرسال المعاينة");
+      }
+      await db
+        .update(schema.projects)
+        .set({ siteReport: args.report, status: "inspection_sent" })
+        .where(eq(schema.projects.id, args.projectId));
+      await notifyByPermission(
+        db,
+        "projects",
+        "وصل تقرير معاينة",
+        `أرسل ${caller.fullName} تقرير معاينة المشروع ${project.serial} — بانتظار قرار القبول أو الرفض`,
+        caller.id,
+      );
+      await audit(db, caller.id, caller.username, "submit_inspection", `إرسال معاينة المشروع ${project.serial}`);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  decideInspection: defineAction({
+    description:
+      "Projects manager accepts or rejects a site inspection (rejection needs a documented reason).",
+    request: z.object({
+      token: tokenField,
+      projectId: z.number().int().positive(),
+      decision: z.enum(["accepted", "rejected"]),
+      reason: z.string().max(1000).default(""),
+    }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "projects");
+      const projectRows = await db
+        .select()
+        .from(schema.projects)
+        .where(eq(schema.projects.id, args.projectId));
+      const project = projectRows[0];
+      if (!project) throw new Error("المشروع غير موجود");
+      if (project.status !== "inspection_sent") {
+        throw new Error("لا توجد معاينة مرسلة بانتظار القرار لهذا المشروع");
+      }
+      if (args.decision === "rejected" && !args.reason.trim()) {
+        throw new Error("اكتب سبب الرفض — الرفض يكون بسبب موثق");
+      }
+      await db
+        .update(schema.projects)
+        .set({
+          status: args.decision === "accepted" ? "inspection_accepted" : "inspection_rejected",
+          inspectionReason: args.decision === "rejected" ? args.reason : "",
+          decidedByName: caller.fullName,
+          decidedAt: new Date(),
+        })
+        .where(eq(schema.projects.id, args.projectId));
+      const assignmentRows = await db
+        .select()
+        .from(schema.assignments)
+        .where(eq(schema.assignments.projectId, args.projectId));
+      await notifyUsers(
+        db,
+        assignmentRows.map((a) => a.technicianId),
+        args.decision === "accepted" ? "قُبلت المعاينة" : "رُفضت المعاينة",
+        args.decision === "accepted"
+          ? `قبل مدير المشاريع معاينة المشروع ${project.serial} — يبدأ إعداد عرض السعر`
+          : `رفض مدير المشاريع معاينة المشروع ${project.serial} — السبب: ${args.reason}`,
+      );
+      await audit(
+        db,
+        caller.id,
+        caller.username,
+        args.decision === "accepted" ? "inspection_accepted" : "inspection_rejected",
+        `${args.decision === "accepted" ? "قبول" : "رفض"} معاينة المشروع ${project.serial}${args.reason ? ` — ${args.reason}` : ""}`,
+      );
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  // -------------------------------------------------------------- items
+  listItems: defineAction({
+    description: "Lists the materials/items catalog with stock quantities.",
+    request: z.object({ token: tokenField }),
+    response: z.object({
+      items: z.array(
+        z.object({
+          id: z.number(),
+          code: z.string(),
+          name: z.string(),
+          unit: z.string(),
+          salePrice: z.number(),
+          costPrice: z.number(),
+          stock: z.number(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["items", "quotations", "disbursement"]);
+      const rows = await db
+        .select()
+        .from(schema.items)
+        .orderBy(asc(schema.items.code));
+      return {
+        items: rows.map((i) => ({
+          id: i.id,
+          code: i.code,
+          name: i.name,
+          unit: i.unit,
+          salePrice: i.salePrice,
+          costPrice: i.costPrice,
+          stock: i.stock,
+        })),
+      };
+    },
+  }),
+
+  createItem: defineAction({
+    description: "Adds a catalog item with an automatic non-repeating code (ITM-0001) unless a unique code is given.",
+    request: z.object({
+      token: tokenField,
+      code: z.string().trim().max(30).optional(),
+      name: z.string().trim().min(1).max(200),
+      unit: z.string().trim().min(1).max(30).default("حبة"),
+      salePrice: z.number().min(0).default(0),
+      costPrice: z.number().min(0).default(0),
+      stock: z.number().min(0).default(0),
+    }),
+    response: z.object({ id: z.number(), code: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "items");
+      let code = args.code?.trim() ?? "";
+      if (code) {
+        const used = await db
+          .select()
+          .from(schema.items)
+          .where(eq(schema.items.code, code));
+        if (used[0]) throw new Error("كود الصنف مستخدم مسبقًا — الأكواد لا تتكرر");
+      } else {
+        code = await nextSerial(db, "ITM", "ITM", async (s) => {
+          const used = await db
+            .select()
+            .from(schema.items)
+            .where(eq(schema.items.code, s));
+          return !!used[0];
+        });
+      }
+      const inserted = await db
+        .insert(schema.items)
+        .values({
+          code,
+          name: args.name,
+          unit: args.unit,
+          salePrice: args.salePrice,
+          costPrice: args.costPrice,
+          stock: args.stock,
+        })
+        .returning({ id: schema.items.id });
+      const row = inserted[0];
+      if (!row) throw new Error("تعذّر إنشاء الصنف");
+      await audit(db, caller.id, caller.username, "create_item", `صنف جديد ${code}: ${args.name}`);
+      ctx.invalidateQueries();
+      return { id: row.id, code };
+    },
+  }),
+
+  updateItem: defineAction({
+    description: "Edits a catalog item (name, unit, prices, stock, code — code must stay unique).",
+    request: z.object({
+      token: tokenField,
+      id: z.number().int().positive(),
+      code: z.string().trim().min(1).max(30),
+      name: z.string().trim().min(1).max(200),
+      unit: z.string().trim().min(1).max(30),
+      salePrice: z.number().min(0),
+      costPrice: z.number().min(0),
+      stock: z.number().min(0),
+    }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "items");
+      const rows = await db
+        .select()
+        .from(schema.items)
+        .where(eq(schema.items.id, args.id));
+      const item = rows[0];
+      if (!item) throw new Error("الصنف غير موجود");
+      if (args.code !== item.code) {
+        const used = await db
+          .select()
+          .from(schema.items)
+          .where(eq(schema.items.code, args.code));
+        if (used[0]) throw new Error("كود الصنف مستخدم مسبقًا — الأكواد لا تتكرر");
+      }
+      await db
+        .update(schema.items)
+        .set({
+          code: args.code,
+          name: args.name,
+          unit: args.unit,
+          salePrice: args.salePrice,
+          costPrice: args.costPrice,
+          stock: args.stock,
+        })
+        .where(eq(schema.items.id, args.id));
+      await audit(db, caller.id, caller.username, "update_item", `تعديل صنف ${args.code}: ${args.name}`);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  deleteItem: defineAction({
+    description: "Deletes a catalog item only when it has no movements in quotations, disbursements or returns.",
+    request: z.object({ token: tokenField, id: z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "items");
+      const used = await db
+        .select()
+        .from(schema.quotationItems)
+        .where(eq(schema.quotationItems.itemId, args.id));
+      if (used.length > 0) {
+        throw new Error("لا يمكن حذف صنف له حركات في عروض الأسعار");
+      }
+      await db.delete(schema.items).where(eq(schema.items.id, args.id));
+      await audit(db, caller.id, caller.username, "delete_item", `حذف صنف رقم ${args.id}`);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  importItems: defineAction({
+    description: "Imports catalog items in bulk (CSV rows), reporting imported, duplicate and rejected counts.",
+    request: z.object({
+      token: tokenField,
+      rows: z
+        .array(
+          z.object({
+            code: z.string().max(30).default(""),
+            name: z.string().max(200).default(""),
+            unit: z.string().max(30).default("حبة"),
+            salePrice: z.number().min(0).default(0),
+            costPrice: z.number().min(0).default(0),
+            stock: z.number().min(0).default(0),
+          }),
+        )
+        .max(1000),
+    }),
+    response: z.object({
+      imported: z.number(),
+      duplicates: z.number(),
+      rejected: z.number(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "items");
+      let imported = 0;
+      let duplicates = 0;
+      let rejected = 0;
+      for (const row of args.rows) {
+        const name = row.name.trim();
+        if (!name) {
+          rejected += 1;
+          continue;
+        }
+        let code = row.code.trim();
+        if (code) {
+          const used = await db
+            .select()
+            .from(schema.items)
+            .where(eq(schema.items.code, code));
+          if (used[0]) {
+            duplicates += 1;
+            continue;
+          }
+        } else {
+          code = await nextSerial(db, "ITM", "ITM", async (s) => {
+            const used = await db
+              .select()
+              .from(schema.items)
+              .where(eq(schema.items.code, s));
+            return !!used[0];
+          });
+        }
+        await db.insert(schema.items).values({
+          code,
+          name,
+          unit: row.unit.trim() || "حبة",
+          salePrice: row.salePrice,
+          costPrice: row.costPrice,
+          stock: row.stock,
+        });
+        imported += 1;
+      }
+      await audit(db, caller.id, caller.username, "import_items", `استيراد أصناف: ${imported} مستورد، ${duplicates} مكرر، ${rejected} مرفوض`);
+      ctx.invalidateQueries();
+      return { imported, duplicates, rejected };
+    },
+  }),
+
+  // -------------------------------------------------------------- quotations
+  listQuotations: defineAction({
+    description:
+      "Lists quotations with project, client, line items and disbursement progress.",
+    request: z.object({ token: tokenField }),
+    response: z.object({
+      quotations: z.array(
+        z.object({
+          id: z.number(),
+          serial: z.string(),
+          revision: z.string(),
+          supersededBy: z.number().nullable(),
+          projectId: z.number(),
+          projectSerial: z.string(),
+          projectType: z.string(),
+          clientId: z.number(),
+          clientName: z.string(),
+          clientPhone: z.string(),
+          status: z.string(),
+          taxRate: z.number(),
+          subtotal: z.number(),
+          maintenanceIncluded: z.boolean(),
+          maintenanceType: z.string(),
+          maintenanceAmount: z.number(),
+          maintenanceMonths: z.number(),
+          taxAmount: z.number(),
+          total: z.number(),
+          returnsValue: z.number(),
+          netTotal: z.number(),
+          clientNote: z.string(),
+          gmReason: z.string(),
+          createdAt: z.string(),
+          updatedAt: z.string(),
+          items: z.array(
+            z.object({
+              id: z.number(),
+              itemId: z.number().nullable(),
+              name: z.string(),
+              unit: z.string(),
+              qty: z.number(),
+              unitPrice: z.number(),
+              disbursed: z.number(),
+              returned: z.number(),
+            }),
+          ),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, [
+        "quotations",
+        "approval",
+        "disbursement",
+        "returns",
+        "contracts",
+        "finance_approval",
+        "reports",
+        "accounts",
+      ]);
+      const quoteRows = await db
+        .select()
+        .from(schema.quotations)
+        .orderBy(desc(schema.quotations.id));
+      const projectRows = await db.select().from(schema.projects);
+      const clientRows = await db.select().from(schema.clients);
+      const itemRows = await db.select().from(schema.quotationItems);
+      const disbRows = await db.select().from(schema.disbursements);
+      const returnRows = await db.select().from(schema.materialReturns);
+      const projectById = new Map(projectRows.map((p) => [p.id, p]));
+      const clientById = new Map(clientRows.map((c) => [c.id, c]));
+      return {
+        quotations: quoteRows.map((q) => {
+          const project = projectById.get(q.projectId);
+          const client = project ? clientById.get(project.clientId) : undefined;
+          const items = itemRows
+            .filter((i) => i.quotationId === q.id)
+            .map((i) => ({
+              id: i.id,
+              itemId: i.itemId,
+              name: i.name,
+              unit: i.unit,
+              qty: i.qty,
+              unitPrice: i.unitPrice,
+              disbursed: disbRows
+                .filter((d) => d.quotationItemId === i.id)
+                .reduce((s, d) => s + d.qty, 0),
+              returned: returnRows
+                .filter((r) => r.quotationItemId === i.id)
+                .reduce((s, r) => s + r.qty, 0),
+            }));
+          const returnsValue = round2(
+            items.reduce(
+              (s, i) => s + i.returned * i.unitPrice * (1 + q.taxRate / 100),
+              0,
+            ),
+          );
+          return {
+            id: q.id,
+            serial: q.serial,
+            revision: q.revision,
+            supersededBy: q.supersededBy,
+            projectId: q.projectId,
+            projectSerial: project?.serial ?? "—",
+            projectType: project?.type ?? "",
+            clientId: project?.clientId ?? 0,
+            clientName: client?.name ?? "—",
+            clientPhone: client?.phone ?? "",
+            status: q.status,
+            taxRate: q.taxRate,
+            subtotal: q.subtotal,
+            maintenanceIncluded: q.maintenanceIncluded,
+            maintenanceType: q.maintenanceType,
+            maintenanceAmount: q.maintenanceAmount,
+            maintenanceMonths: q.maintenanceMonths,
+            taxAmount: q.taxAmount,
+            total: q.total,
+            returnsValue,
+            netTotal: round2(q.total - returnsValue),
+            clientNote: q.clientNote,
+            gmReason: q.gmReason,
+            createdAt: q.createdAt.toISOString(),
+            updatedAt: q.updatedAt.toISOString(),
+            items,
+          };
+        }),
+      };
+    },
+  }),
+
+  createQuotation: defineAction({
+    description:
+      "Creates a quotation (draft) for a project whose site inspection was accepted, with material lines and an optional maintenance contract.",
+    request: z.object({
+      token: tokenField,
+      projectId: z.number().int().positive(),
+      items: z
+        .array(
+          z.object({
+            itemId: z.number().int().positive().nullable().default(null),
+            name: z.string().trim().min(1).max(200),
+            unit: z.string().max(30).default(""),
+            qty: z.number().positive(),
+            unitPrice: z.number().min(0),
+          }),
+        )
+        .min(1)
+        .max(200),
+      maintenanceIncluded: z.boolean().default(false),
+      maintenanceType: z.string().max(120).default(""),
+      maintenanceAmount: z.number().min(0).default(0),
+      maintenanceMonths: z.number().int().min(0).max(120).default(0),
+    }),
+    response: z.object({ id: z.number(), serial: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "quotations");
+      const projectRows = await db
+        .select()
+        .from(schema.projects)
+        .where(eq(schema.projects.id, args.projectId));
+      const project = projectRows[0];
+      if (!project) throw new Error("المشروع غير موجود");
+      if (project.status !== "inspection_accepted") {
+        throw new Error("يُنشأ عرض السعر بعد قبول معاينة الموقع من مدير المشاريع");
+      }
+      const settingsRows = await db
+        .select()
+        .from(schema.settings)
+        .where(eq(schema.settings.id, 1));
+      const taxRate = settingsRows[0]?.taxRate ?? 15;
+      const subtotal = round2(
+        args.items.reduce((s, i) => s + i.qty * i.unitPrice, 0),
+      );
+      const maintenanceAmount = args.maintenanceIncluded ? args.maintenanceAmount : 0;
+      const taxAmount = round2((subtotal + maintenanceAmount) * (taxRate / 100));
+      const total = round2(subtotal + maintenanceAmount + taxAmount);
+      const serial = await nextSerial(db, "Q", "Q", async (s) => {
+        const used = await db
+          .select()
+          .from(schema.quotations)
+          .where(eq(schema.quotations.serial, s));
+        return !!used[0];
+      });
+      const inserted = await db
+        .insert(schema.quotations)
+        .values({
+          serial,
+          revision: "R1",
+          projectId: args.projectId,
+          status: "draft",
+          taxRate,
+          subtotal,
+          maintenanceIncluded: args.maintenanceIncluded,
+          maintenanceType: args.maintenanceIncluded ? args.maintenanceType : "",
+          maintenanceAmount,
+          maintenanceMonths: args.maintenanceIncluded ? args.maintenanceMonths : 0,
+          taxAmount,
+          total,
+          createdBy: caller.id,
+        })
+        .returning({ id: schema.quotations.id });
+      const row = inserted[0];
+      if (!row) throw new Error("تعذّر إنشاء عرض السعر");
+      for (const item of args.items) {
+        await db.insert(schema.quotationItems).values({
+          quotationId: row.id,
+          itemId: item.itemId,
+          name: item.name,
+          unit: item.unit,
+          qty: item.qty,
+          unitPrice: item.unitPrice,
+        });
+      }
+      await audit(db, caller.id, caller.username, "create_quotation", `عرض سعر جديد ${serial} للمشروع ${project.serial} — الإجمالي ${total}`);
+      ctx.invalidateQueries();
+      return { id: row.id, serial };
+    },
+  }),
+
+  updateQuotation: defineAction({
+    description: "Edits a draft quotation's lines and maintenance contract, recalculating totals.",
+    request: z.object({
+      token: tokenField,
+      id: z.number().int().positive(),
+      items: z
+        .array(
+          z.object({
+            itemId: z.number().int().positive().nullable().default(null),
+            name: z.string().trim().min(1).max(200),
+            unit: z.string().max(30).default(""),
+            qty: z.number().positive(),
+            unitPrice: z.number().min(0),
+          }),
+        )
+        .min(1)
+        .max(200),
+      maintenanceIncluded: z.boolean().default(false),
+      maintenanceType: z.string().max(120).default(""),
+      maintenanceAmount: z.number().min(0).default(0),
+      maintenanceMonths: z.number().int().min(0).max(120).default(0),
+    }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "quotations");
+      const rows = await db
+        .select()
+        .from(schema.quotations)
+        .where(eq(schema.quotations.id, args.id));
+      const quotation = rows[0];
+      if (!quotation) throw new Error("عرض السعر غير موجود");
+      if (quotation.status !== "draft") {
+        throw new Error("لا يمكن تعديل عرض سعر بعد إرساله");
+      }
+      const subtotal = round2(
+        args.items.reduce((s, i) => s + i.qty * i.unitPrice, 0),
+      );
+      const maintenanceAmount = args.maintenanceIncluded ? args.maintenanceAmount : 0;
+      const taxAmount = round2(
+        (subtotal + maintenanceAmount) * (quotation.taxRate / 100),
+      );
+      const total = round2(subtotal + maintenanceAmount + taxAmount);
+      await db
+        .delete(schema.quotationItems)
+        .where(eq(schema.quotationItems.quotationId, args.id));
+      for (const item of args.items) {
+        await db.insert(schema.quotationItems).values({
+          quotationId: args.id,
+          itemId: item.itemId,
+          name: item.name,
+          unit: item.unit,
+          qty: item.qty,
+          unitPrice: item.unitPrice,
+        });
+      }
+      await db
+        .update(schema.quotations)
+        .set({
+          subtotal,
+          maintenanceIncluded: args.maintenanceIncluded,
+          maintenanceType: args.maintenanceIncluded ? args.maintenanceType : "",
+          maintenanceAmount,
+          maintenanceMonths: args.maintenanceIncluded ? args.maintenanceMonths : 0,
+          taxAmount,
+          total,
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.quotations.id, args.id));
+      await audit(db, caller.id, caller.username, "update_quotation", `تعديل عرض السعر ${quotation.serial}`);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  createQuotationRevision: defineAction({
+    description:
+      "Issues a new revision (R2, R3…) of a quotation: copies it with its lines as a fresh draft with the next revision label, marks the old one superseded and logs it in the audit trail.",
+    request: z.object({ token: tokenField, id: z.number().int().positive() }),
+    response: z.object({ id: z.number(), serial: z.string(), revision: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "quotations");
+      const rows = await db
+        .select()
+        .from(schema.quotations)
+        .where(eq(schema.quotations.id, args.id));
+      const source = rows[0];
+      if (!source) throw new Error("عرض السعر غير موجود");
+      if (source.supersededBy) {
+        throw new Error("صدرت مراجعة أحدث لهذا العرض — أنشئ المراجعة من أحدث نسخة");
+      }
+      if (source.status === "gm_approved" || source.status === "financially_approved") {
+        throw new Error("لا تُنشأ مراجعات لعرض معمّد أو معتمد ماليًا");
+      }
+      const n = Number(source.revision.replace(/^R/, "")) || 1;
+      const revision = `R${n + 1}`;
+      const settingsRows = await db
+        .select()
+        .from(schema.settings)
+        .where(eq(schema.settings.id, 1));
+      const taxRate = settingsRows[0]?.taxRate ?? 15;
+      const serial = await nextSerial(db, "Q", "Q", async (s) => {
+        const used = await db
+          .select()
+          .from(schema.quotations)
+          .where(eq(schema.quotations.serial, s));
+        return !!used[0];
+      });
+      const inserted = await db
+        .insert(schema.quotations)
+        .values({
+          serial,
+          revision,
+          projectId: source.projectId,
+          status: "draft",
+          taxRate,
+          subtotal: source.subtotal,
+          maintenanceIncluded: source.maintenanceIncluded,
+          maintenanceType: source.maintenanceType,
+          maintenanceAmount: source.maintenanceAmount,
+          maintenanceMonths: source.maintenanceMonths,
+          taxAmount: source.taxAmount,
+          total: source.total,
+          createdBy: caller.id,
+        })
+        .returning({ id: schema.quotations.id });
+      const row = inserted[0];
+      if (!row) throw new Error("تعذّر إنشاء المراجعة");
+      const lines = await db
+        .select()
+        .from(schema.quotationItems)
+        .where(eq(schema.quotationItems.quotationId, args.id));
+      for (const line of lines) {
+        await db.insert(schema.quotationItems).values({
+          quotationId: row.id,
+          itemId: line.itemId,
+          name: line.name,
+          unit: line.unit,
+          qty: line.qty,
+          unitPrice: line.unitPrice,
+        });
+      }
+      await db
+        .update(schema.quotations)
+        .set({ supersededBy: row.id })
+        .where(eq(schema.quotations.id, args.id));
+      await audit(
+        db,
+        caller.id,
+        caller.username,
+        "quotation_revision",
+        `إصدار مراجعة ${revision} من عرض السعر ${source.serial} ${source.revision} — العرض الجديد ${serial}`,
+      );
+      ctx.invalidateQueries();
+      return { id: row.id, serial, revision };
+    },
+  }),
+
+  deleteQuotation: defineAction({
+    description: "Deletes a draft quotation that was never sent.",
+    request: z.object({ token: tokenField, id: z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "quotations");
+      const rows = await db
+        .select()
+        .from(schema.quotations)
+        .where(eq(schema.quotations.id, args.id));
+      const quotation = rows[0];
+      if (!quotation) throw new Error("عرض السعر غير موجود");
+      if (quotation.status !== "draft") {
+        throw new Error("لا يمكن حذف عرض سعر بعد إرساله");
+      }
+      await db
+        .delete(schema.quotationItems)
+        .where(eq(schema.quotationItems.quotationId, args.id));
+      await db.delete(schema.quotations).where(eq(schema.quotations.id, args.id));
+      await audit(db, caller.id, caller.username, "delete_quotation", `حذف عرض السعر ${quotation.serial}`);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  sendQuotation: defineAction({
+    description: "Sends a draft quotation to the client (draft → sent).",
+    request: z.object({ token: tokenField, id: z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "quotations");
+      const rows = await db
+        .select()
+        .from(schema.quotations)
+        .where(eq(schema.quotations.id, args.id));
+      const quotation = rows[0];
+      if (!quotation) throw new Error("عرض السعر غير موجود");
+      if (quotation.status !== "draft") {
+        throw new Error("الإرسال يكون من حالة المسودة فقط");
+      }
+      await db
+        .update(schema.quotations)
+        .set({ status: "sent", updatedAt: new Date() })
+        .where(eq(schema.quotations.id, args.id));
+      await audit(db, caller.id, caller.username, "send_quotation", `إرسال عرض السعر ${quotation.serial} للعميل`);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  clientDecision: defineAction({
+    description:
+      "Records the client's acceptance or rejection of a sent quotation; acceptance notifies the GM, Accounts and Secretariat.",
+    request: z.object({
+      token: tokenField,
+      id: z.number().int().positive(),
+      decision: z.enum(["accepted", "rejected"]),
+      note: z.string().max(1000).default(""),
+    }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "quotations");
+      const rows = await db
+        .select()
+        .from(schema.quotations)
+        .where(eq(schema.quotations.id, args.id));
+      const quotation = rows[0];
+      if (!quotation) throw new Error("عرض السعر غير موجود");
+      if (quotation.status !== "sent") {
+        throw new Error("رد العميل يُسجَّل على عرض مُرسل فقط");
+      }
+      await db
+        .update(schema.quotations)
+        .set({
+          status: args.decision === "accepted" ? "client_accepted" : "client_rejected",
+          clientNote: args.note,
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.quotations.id, args.id));
+      if (args.decision === "accepted") {
+        const title = "قبل العميل عرض السعر";
+        const body = `قبل العميل عرض السعر ${quotation.serial} بإجمالي ${quotation.total} — بانتظار تعميد المدير العام وبدء تجهيز المواد والعقود`;
+        await notifyByPermission(db, "approval", title, body, caller.id);
+        await notifyByPermission(db, "accounts", title, body, caller.id);
+        await notifyByPermission(db, "contracts", title, body, caller.id);
+      }
+      await audit(
+        db,
+        caller.id,
+        caller.username,
+        args.decision === "accepted" ? "client_accepted" : "client_rejected",
+        `${args.decision === "accepted" ? "قبول" : "رفض"} العميل لعرض السعر ${quotation.serial}`,
+      );
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  gmDecision: defineAction({
+    description:
+      "GM electronic approval (تعميد) or rejection with reason of a client-accepted quotation; approval auto-creates the maintenance contract and notifies Accounts, storekeeper and Secretariat.",
+    request: z.object({
+      token: tokenField,
+      id: z.number().int().positive(),
+      decision: z.enum(["approved", "rejected"]),
+      reason: z.string().max(1000).default(""),
+    }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "approval");
+      // Role guard (server-side, independent of stored permissions): only the
+      // GM or the system admin may approve/reject — a projects manager whose
+      // stored permissions still contain "approval" is rejected here, so the
+      // quotation status can never be saved while the follow-up writes
+      // (materials, contracts, notifications) silently fail.
+      if (caller.role !== "gm" && caller.role !== "admin") {
+        throw new Error(
+          args.decision === "approved"
+            ? "التعميد الإلكتروني من صلاحيات المدير العام ومدير النظام فقط — سجّل الدخول بحساب المدير العام."
+            : "رفض التعميد من صلاحيات المدير العام ومدير النظام فقط — سجّل الدخول بحساب المدير العام.",
+        );
+      }
+      const rows = await db
+        .select()
+        .from(schema.quotations)
+        .where(eq(schema.quotations.id, args.id));
+      const quotation = rows[0];
+      if (!quotation) throw new Error("عرض السعر غير موجود");
+      if (quotation.status !== "client_accepted") {
+        throw new Error("التعميد يكون على عرض قبله العميل فقط");
+      }
+      if (args.decision === "rejected" && !args.reason.trim()) {
+        throw new Error("اكتب سبب رفض التعميد");
+      }
+      await db
+        .update(schema.quotations)
+        .set({
+          status: args.decision === "approved" ? "gm_approved" : "gm_rejected",
+          gmReason: args.decision === "rejected" ? args.reason : "",
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.quotations.id, args.id));
+      if (args.decision === "approved") {
+        if (quotation.maintenanceIncluded) {
+          const existing = await db
+            .select()
+            .from(schema.contracts)
+            .where(eq(schema.contracts.quotationId, args.id));
+          if (!existing[0]) {
+            const projectRows = await db
+              .select()
+              .from(schema.projects)
+              .where(eq(schema.projects.id, quotation.projectId));
+            const clientRows = projectRows[0]
+              ? await db
+                  .select()
+                  .from(schema.clients)
+                  .where(eq(schema.clients.id, projectRows[0].clientId))
+              : [];
+            const serial = await nextSerial(db, "C", "C", async (s) => {
+              const used = await db
+                .select()
+                .from(schema.contracts)
+                .where(eq(schema.contracts.serial, s));
+              return !!used[0];
+            });
+            await db.insert(schema.contracts).values({
+              serial,
+              quotationId: args.id,
+              projectId: quotation.projectId,
+              type: "عقد صيانة",
+              title: `عقد صيانة ${quotation.maintenanceType || ""} — ${clientRows[0]?.name ?? ""} (${quotation.maintenanceMonths} شهر)`,
+              status: "prepared",
+              autoCreated: true,
+            });
+          }
+        }
+        const title = "تم تعميد عرض السعر";
+        const body = `عمّد المدير العام عرض السعر ${quotation.serial} — ابدأوا صرف المواد وتجهيز العقود`;
+        await notifyByPermission(db, "disbursement", title, body, caller.id);
+        await notifyByPermission(db, "accounts", title, body, caller.id);
+        await notifyByPermission(db, "contracts", title, body, caller.id);
+      }
+      await audit(
+        db,
+        caller.id,
+        caller.username,
+        args.decision === "approved" ? "gm_approved" : "gm_rejected",
+        `${args.decision === "approved" ? "تعميد" : "رفض تعميد"} عرض السعر ${quotation.serial}${args.reason ? ` — ${args.reason}` : ""}`,
+      );
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  // -------------------------------------------------------------- disbursement & returns
+  getQuotationDetail: defineAction({
+    description:
+      "Returns one quotation with per-line disbursed/returned quantities and the disbursement and return records.",
+    request: z.object({ token: tokenField, id: z.number().int().positive() }),
+    response: z.object({
+      disbursements: z.array(
+        z.object({
+          id: z.number(),
+          quotationItemId: z.number(),
+          itemName: z.string(),
+          qty: z.number(),
+          createdByName: z.string(),
+          createdAt: z.string(),
+        }),
+      ),
+      returns: z.array(
+        z.object({
+          id: z.number(),
+          quotationItemId: z.number(),
+          itemName: z.string(),
+          qty: z.number(),
+          note: z.string(),
+          createdByName: z.string(),
+          createdAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, [
+        "quotations",
+        "approval",
+        "disbursement",
+        "returns",
+        "finance_approval",
+        "reports",
+      ]);
+      const itemRows = await db
+        .select()
+        .from(schema.quotationItems)
+        .where(eq(schema.quotationItems.quotationId, args.id));
+      const itemName = new Map(itemRows.map((i) => [i.id, i.name]));
+      const disbRows = await db
+        .select()
+        .from(schema.disbursements)
+        .where(eq(schema.disbursements.quotationId, args.id))
+        .orderBy(asc(schema.disbursements.id));
+      const returnRows = await db
+        .select()
+        .from(schema.materialReturns)
+        .where(eq(schema.materialReturns.quotationId, args.id))
+        .orderBy(asc(schema.materialReturns.id));
+      return {
+        disbursements: disbRows.map((d) => ({
+          id: d.id,
+          quotationItemId: d.quotationItemId,
+          itemName: itemName.get(d.quotationItemId) ?? "—",
+          qty: d.qty,
+          createdByName: d.createdByName,
+          createdAt: d.createdAt.toISOString(),
+        })),
+        returns: returnRows.map((r) => ({
+          id: r.id,
+          quotationItemId: r.quotationItemId,
+          itemName: itemName.get(r.quotationItemId) ?? "—",
+          qty: r.qty,
+          note: r.note,
+          createdByName: r.createdByName,
+          createdAt: r.createdAt.toISOString(),
+        })),
+      };
+    },
+  }),
+
+  disburse: defineAction({
+    description:
+      "Disburses materials for a GM-approved quotation line, guarding the remaining quantity and the catalog stock.",
+    request: z.object({
+      token: tokenField,
+      quotationId: z.number().int().positive(),
+      quotationItemId: z.number().int().positive(),
+      qty: z.number().positive(),
+    }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "disbursement");
+      const quoteRows = await db
+        .select()
+        .from(schema.quotations)
+        .where(eq(schema.quotations.id, args.quotationId));
+      const quotation = quoteRows[0];
+      if (!quotation) throw new Error("عرض السعر غير موجود");
+      if (quotation.status !== "gm_approved") {
+        throw new Error("صرف المواد يكون بعد تعميد المدير العام وقبل الاعتماد المالي");
+      }
+      const itemRows = await db
+        .select()
+        .from(schema.quotationItems)
+        .where(eq(schema.quotationItems.id, args.quotationItemId));
+      const line = itemRows[0];
+      if (!line || line.quotationId !== args.quotationId) {
+        throw new Error("بند المادة غير موجود في هذا العرض");
+      }
+      const disbRows = await db
+        .select()
+        .from(schema.disbursements)
+        .where(eq(schema.disbursements.quotationItemId, args.quotationItemId));
+      const already = disbRows.reduce((s, d) => s + d.qty, 0);
+      if (already + args.qty > line.qty) {
+        throw new Error(`لا يمكن صرف أكثر من المتبقي للبند (${line.qty - already})`);
+      }
+      if (line.itemId) {
+        const catalogRows = await db
+          .select()
+          .from(schema.items)
+          .where(eq(schema.items.id, line.itemId));
+        const catalog = catalogRows[0];
+        if (catalog) {
+          if (args.qty > catalog.stock) {
+            throw new Error(`رصيد الصنف في المخزون لا يكفي (المتاح ${catalog.stock})`);
+          }
+          await db
+            .update(schema.items)
+            .set({ stock: round2(catalog.stock - args.qty) })
+            .where(eq(schema.items.id, catalog.id));
+        }
+      }
+      await db.insert(schema.disbursements).values({
+        quotationId: args.quotationId,
+        quotationItemId: args.quotationItemId,
+        qty: args.qty,
+        createdBy: caller.id,
+        createdByName: caller.fullName,
+      });
+      // Fully disbursed? Notify financial approval holders.
+      const allLines = await db
+        .select()
+        .from(schema.quotationItems)
+        .where(eq(schema.quotationItems.quotationId, args.quotationId));
+      const allDisb = await db
+        .select()
+        .from(schema.disbursements)
+        .where(eq(schema.disbursements.quotationId, args.quotationId));
+      const complete = allLines.every((l) => {
+        const sum =
+          allDisb
+            .filter((d) => d.quotationItemId === l.id)
+            .reduce((s, d) => s + d.qty, 0) +
+          (l.id === args.quotationItemId ? 0 : 0);
+        return sum >= l.qty;
+      });
+      if (complete) {
+        await notifyByPermission(
+          db,
+          "finance_approval",
+          "اكتمل صرف المواد",
+          `اكتمل صرف مواد عرض السعر ${quotation.serial} — جاهز للاعتماد المالي وتسجيل المديونية`,
+          caller.id,
+        );
+      }
+      await audit(db, caller.id, caller.username, "disburse", `صرف ${args.qty} من «${line.name}» لعرض السعر ${quotation.serial}`);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  createReturn: defineAction({
+    description:
+      "Returns disbursed materials for a financially approved quotation; the value reduces the client's debt and restores stock.",
+    request: z.object({
+      token: tokenField,
+      quotationId: z.number().int().positive(),
+      quotationItemId: z.number().int().positive(),
+      qty: z.number().positive(),
+      note: z.string().max(500).default(""),
+    }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "returns");
+      const quoteRows = await db
+        .select()
+        .from(schema.quotations)
+        .where(eq(schema.quotations.id, args.quotationId));
+      const quotation = quoteRows[0];
+      if (!quotation) throw new Error("عرض السعر غير موجود");
+      if (quotation.status !== "financially_approved") {
+        throw new Error("مرتجع المواد يكون لعرض معتمد ماليًا فقط");
+      }
+      const itemRows = await db
+        .select()
+        .from(schema.quotationItems)
+        .where(eq(schema.quotationItems.id, args.quotationItemId));
+      const line = itemRows[0];
+      if (!line || line.quotationId !== args.quotationId) {
+        throw new Error("بند المادة غير موجود في هذا العرض");
+      }
+      const disbRows = await db
+        .select()
+        .from(schema.disbursements)
+        .where(eq(schema.disbursements.quotationItemId, args.quotationItemId));
+      const disbursed = disbRows.reduce((s, d) => s + d.qty, 0);
+      const returnRows = await db
+        .select()
+        .from(schema.materialReturns)
+        .where(eq(schema.materialReturns.quotationItemId, args.quotationItemId));
+      const returned = returnRows.reduce((s, r) => s + r.qty, 0);
+      if (args.qty > disbursed - returned) {
+        throw new Error(`الكمية تتجاوز المنصرف غير المرتجع (${disbursed - returned})`);
+      }
+      const insertedReturn = await db
+        .insert(schema.materialReturns)
+        .values({
+          quotationId: args.quotationId,
+          quotationItemId: args.quotationItemId,
+          qty: args.qty,
+          note: args.note,
+          createdBy: caller.id,
+          createdByName: caller.fullName,
+        })
+        .returning({ id: schema.materialReturns.id });
+      const returnRow = insertedReturn[0];
+      // Post the reversal to the ledger: the return reduces revenue and VAT
+      // and credits the client's account (Dr revenue + Dr VAT / Cr العملاء).
+      {
+        const revenue = round2(args.qty * line.unitPrice);
+        const total = round2(revenue * (1 + quotation.taxRate / 100));
+        const vat = round2(total - revenue);
+        await postJournal(db, {
+          dateStr: todayStrServer(),
+          description: `مرتجع مواد — ${line.name} — عرض السعر ${quotation.serial}`,
+          refType: "return",
+          refId: returnRow?.id ?? null,
+          createdBy: caller.id,
+          lines: [
+            { accountCode: "41101001", debit: revenue, credit: 0 },
+            { accountCode: "22106001", debit: vat, credit: 0 },
+            { accountCode: "12301", debit: 0, credit: total },
+          ],
+        });
+      }
+      if (line.itemId) {
+        const catalogRows = await db
+          .select()
+          .from(schema.items)
+          .where(eq(schema.items.id, line.itemId));
+        const catalog = catalogRows[0];
+        if (catalog) {
+          await db
+            .update(schema.items)
+            .set({ stock: round2(catalog.stock + args.qty) })
+            .where(eq(schema.items.id, catalog.id));
+        }
+      }
+      await audit(db, caller.id, caller.username, "material_return", `مرتجع ${args.qty} من «${line.name}» لعرض السعر ${quotation.serial} — تُخفَّض مديونية العميل`);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  // -------------------------------------------------------------- contracts
+  listContracts: defineAction({
+    description: "Lists contracts with their quotation, project and client.",
+    request: z.object({ token: tokenField }),
+    response: z.object({
+      contracts: z.array(
+        z.object({
+          id: z.number(),
+          serial: z.string(),
+          quotationId: z.number().nullable(),
+          quotationSerial: z.string(),
+          projectSerial: z.string(),
+          clientName: z.string(),
+          type: z.string(),
+          title: z.string(),
+          status: z.string(),
+          autoCreated: z.boolean(),
+          createdAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "contracts");
+      const contractRows = await db
+        .select()
+        .from(schema.contracts)
+        .orderBy(desc(schema.contracts.id));
+      const quoteRows = await db.select().from(schema.quotations);
+      const projectRows = await db.select().from(schema.projects);
+      const clientRows = await db.select().from(schema.clients);
+      const quoteById = new Map(quoteRows.map((q) => [q.id, q]));
+      const projectById = new Map(projectRows.map((p) => [p.id, p]));
+      const clientById = new Map(clientRows.map((c) => [c.id, c]));
+      return {
+        contracts: contractRows.map((c) => {
+          const quote = c.quotationId ? quoteById.get(c.quotationId) : undefined;
+          const project =
+            (c.projectId ? projectById.get(c.projectId) : undefined) ??
+            (quote ? projectById.get(quote.projectId) : undefined);
+          const client = project ? clientById.get(project.clientId) : undefined;
+          return {
+            id: c.id,
+            serial: c.serial,
+            quotationId: c.quotationId,
+            quotationSerial: quote?.serial ?? "",
+            projectSerial: project?.serial ?? "",
+            clientName: client?.name ?? "—",
+            type: c.type,
+            title: c.title,
+            status: c.status,
+            autoCreated: c.autoCreated,
+            createdAt: c.createdAt.toISOString(),
+          };
+        }),
+      };
+    },
+  }),
+
+  createContract: defineAction({
+    description: "Prepares a contract for a GM-approved quotation.",
+    request: z.object({
+      token: tokenField,
+      quotationId: z.number().int().positive(),
+      type: z.string().trim().min(1).max(80),
+      title: z.string().trim().min(1).max(300),
+    }),
+    response: z.object({ id: z.number(), serial: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "contracts");
+      const quoteRows = await db
+        .select()
+        .from(schema.quotations)
+        .where(eq(schema.quotations.id, args.quotationId));
+      const quotation = quoteRows[0];
+      if (!quotation) throw new Error("عرض السعر غير موجود");
+      if (quotation.status !== "gm_approved" && quotation.status !== "financially_approved") {
+        throw new Error("تجهيز العقود يكون للعروض المعمّدة فقط");
+      }
+      const serial = await nextSerial(db, "C", "C", async (s) => {
+        const used = await db
+          .select()
+          .from(schema.contracts)
+          .where(eq(schema.contracts.serial, s));
+        return !!used[0];
+      });
+      const inserted = await db
+        .insert(schema.contracts)
+        .values({
+          serial,
+          quotationId: args.quotationId,
+          projectId: quotation.projectId,
+          type: args.type,
+          title: args.title,
+          status: "prepared",
+          autoCreated: false,
+        })
+        .returning({ id: schema.contracts.id });
+      const row = inserted[0];
+      if (!row) throw new Error("تعذّر إنشاء العقد");
+      await audit(db, caller.id, caller.username, "create_contract", `عقد جديد ${serial} لعرض السعر ${quotation.serial}`);
+      ctx.invalidateQueries();
+      return { id: row.id, serial };
+    },
+  }),
+
+  updateContractStatus: defineAction({
+    description: "Updates a contract's status (prepared / signed / cancelled).",
+    request: z.object({
+      token: tokenField,
+      id: z.number().int().positive(),
+      status: z.enum(["prepared", "signed", "cancelled"]),
+    }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "contracts");
+      await db
+        .update(schema.contracts)
+        .set({ status: args.status })
+        .where(eq(schema.contracts.id, args.id));
+      await audit(db, caller.id, caller.username, "update_contract", `تحديث حالة عقد رقم ${args.id} إلى ${args.status}`);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  // -------------------------------------------------------------- finance approval & payments
+  approveFinancial: defineAction({
+    description:
+      "Financially approves a quotation once all its materials are fully disbursed; the net total becomes a debt on the client.",
+    request: z.object({ token: tokenField, quotationId: z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "finance_approval");
+      const quoteRows = await db
+        .select()
+        .from(schema.quotations)
+        .where(eq(schema.quotations.id, args.quotationId));
+      const quotation = quoteRows[0];
+      if (!quotation) throw new Error("عرض السعر غير موجود");
+      if (quotation.status !== "gm_approved") {
+        throw new Error("الاعتماد المالي يكون بعد تعميد المدير العام");
+      }
+      const lines = await db
+        .select()
+        .from(schema.quotationItems)
+        .where(eq(schema.quotationItems.quotationId, args.quotationId));
+      const disbRows = await db
+        .select()
+        .from(schema.disbursements)
+        .where(eq(schema.disbursements.quotationId, args.quotationId));
+      const incomplete = lines.some((l) => {
+        const sum = disbRows
+          .filter((d) => d.quotationItemId === l.id)
+          .reduce((s, d) => s + d.qty, 0);
+        return sum < l.qty;
+      });
+      if (incomplete) {
+        throw new Error("لا اعتماد مالي قبل اكتمال صرف جميع المواد");
+      }
+      await db
+        .update(schema.quotations)
+        .set({ status: "financially_approved", updatedAt: new Date() })
+        .where(eq(schema.quotations.id, args.quotationId));
+      // Issue the official invoice INV-0001… and post the double-entry journal:
+      // Dr العملاء (total) / Cr إيرادات المشاريع (net) + Cr ضريبة مستحقة (VAT).
+      // A maintenance portion is credited to إيرادات عقود الصيانة instead.
+      const projectRows = await db
+        .select()
+        .from(schema.projects)
+        .where(eq(schema.projects.id, quotation.projectId));
+      const project = projectRows[0];
+      let invoiceSerial = "";
+      const existingInvoice = await db
+        .select()
+        .from(schema.invoices)
+        .where(eq(schema.invoices.quotationId, args.quotationId));
+      if (!existingInvoice[0] && project) {
+        invoiceSerial = await nextSerial(db, "INV", "INV", async (s) => {
+          const used = await db
+            .select()
+            .from(schema.invoices)
+            .where(eq(schema.invoices.serial, s));
+          return !!used[0];
+        });
+        const insertedInvoice = await db
+          .insert(schema.invoices)
+          .values({
+            serial: invoiceSerial,
+            quotationId: args.quotationId,
+            projectId: quotation.projectId,
+            clientId: project.clientId,
+            subtotal: quotation.subtotal,
+            maintenanceAmount: quotation.maintenanceAmount,
+            taxRate: quotation.taxRate,
+            taxAmount: quotation.taxAmount,
+            total: quotation.total,
+            createdBy: caller.id,
+          })
+          .returning({ id: schema.invoices.id });
+        const invoiceRow = insertedInvoice[0];
+        if (invoiceRow) {
+          const netRevenue = round2(quotation.subtotal);
+          const maintenanceRevenue = round2(quotation.maintenanceAmount);
+          await postJournal(db, {
+            dateStr: todayStrServer(),
+            description: `فاتورة ${invoiceSerial} — عرض السعر ${quotation.serial} ${quotation.revision}`,
+            refType: "invoice",
+            refId: invoiceRow.id,
+            createdBy: caller.id,
+            lines: [
+              { accountCode: "12301", debit: quotation.total, credit: 0 },
+              { accountCode: "41101001", debit: 0, credit: netRevenue },
+              { accountCode: "41201", debit: 0, credit: maintenanceRevenue },
+              { accountCode: "22106001", debit: 0, credit: quotation.taxAmount },
+            ],
+          });
+        }
+      }
+      await audit(db, caller.id, caller.username, "financial_approval", `اعتماد مالي لعرض السعر ${quotation.serial} — سُجّلت مديونية ${quotation.total} على العميل${invoiceSerial ? ` — صدرت الفاتورة ${invoiceSerial} ورُحّلت محاسبيًا` : ""}`);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  recordPayment: defineAction({
+    description:
+      "Records a client payment (advance or settlement) reducing the client's debt; a settlement may be linked to an invoice and is posted to the ledger (Dr bank/cash, Cr customers).",
+    request: z.object({
+      token: tokenField,
+      clientId: z.number().int().positive(),
+      quotationId: z.number().int().positive().nullable().default(null),
+      invoiceId: z.number().int().positive().nullable().default(null),
+      amount: z.number().positive(),
+      kind: z.enum(["advance", "settlement"]).default("settlement"),
+      account: z.enum(["bank", "cash"]).default("bank"),
+      note: z.string().max(500).default(""),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["finance_approval", "accounts"]);
+      const clientRows = await db
+        .select()
+        .from(schema.clients)
+        .where(eq(schema.clients.id, args.clientId));
+      if (!clientRows[0]) throw new Error("العميل غير موجود");
+      // Resolve the linked invoice (explicit, or via the quotation).
+      let invoice: typeof schema.invoices.$inferSelect | undefined;
+      if (args.invoiceId) {
+        const invRows = await db
+          .select()
+          .from(schema.invoices)
+          .where(eq(schema.invoices.id, args.invoiceId));
+        invoice = invRows[0];
+        if (!invoice) throw new Error("الفاتورة غير موجودة");
+        if (invoice.clientId !== args.clientId) {
+          throw new Error("الفاتورة لا تخص هذا العميل");
+        }
+      } else if (args.quotationId) {
+        const invRows = await db
+          .select()
+          .from(schema.invoices)
+          .where(eq(schema.invoices.quotationId, args.quotationId));
+        invoice = invRows[0];
+      }
+      if (args.kind === "settlement" && invoice) {
+        const linked = await db
+          .select()
+          .from(schema.payments)
+          .where(eq(schema.payments.invoiceId, invoice.id));
+        const paidSoFar = linked.reduce((s, p) => s + p.amount, 0);
+        if (round2(paidSoFar + args.amount) > round2(invoice.total)) {
+          throw new Error(
+            `المبلغ يتجاوز المتبقي على الفاتورة ${invoice.serial} (${round2(invoice.total - paidSoFar)})`,
+          );
+        }
+      }
+      const inserted = await db
+        .insert(schema.payments)
+        .values({
+          clientId: args.clientId,
+          quotationId: args.quotationId,
+          invoiceId: invoice?.id ?? null,
+          amount: args.amount,
+          kind: args.kind,
+          note: args.note,
+          createdBy: caller.id,
+          createdByName: caller.fullName,
+        })
+        .returning({ id: schema.payments.id });
+      const row = inserted[0];
+      if (!row) throw new Error("تعذّر تسجيل الدفعة");
+      if (args.kind === "settlement") {
+        await postJournal(db, {
+          dateStr: todayStrServer(),
+          description: invoice
+            ? `سند قبض — سداد فاتورة ${invoice.serial} — ${clientRows[0].name}`
+            : `سند قبض — سداد — ${clientRows[0].name}`,
+          refType: "payment",
+          refId: row.id,
+          createdBy: caller.id,
+          lines: [
+            {
+              accountCode: args.account === "cash" ? "12101001" : "12201001",
+              debit: args.amount,
+              credit: 0,
+            },
+            { accountCode: "12301", debit: 0, credit: args.amount },
+          ],
+        });
+      }
+      await audit(db, caller.id, caller.username, "record_payment", `دفعة ${args.kind === "advance" ? "مقدمة" : "سداد"} ${args.amount} من العميل ${clientRows[0].name}${invoice ? ` — فاتورة ${invoice.serial}` : ""}`);
+      ctx.invalidateQueries();
+      return { id: row.id };
+    },
+  }),
+
+  listPayments: defineAction({
+    description: "Lists recorded client payments, optionally for one client.",
+    request: z.object({
+      token: tokenField,
+      clientId: z.number().int().positive().optional(),
+    }),
+    response: z.object({
+      payments: z.array(
+        z.object({
+          id: z.number(),
+          clientId: z.number(),
+          clientName: z.string(),
+          quotationId: z.number().nullable(),
+          quotationSerial: z.string(),
+          invoiceId: z.number().nullable(),
+          invoiceSerial: z.string(),
+          amount: z.number(),
+          kind: z.string(),
+          note: z.string(),
+          createdByName: z.string(),
+          createdAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["finance_approval", "accounts", "reports"]);
+      const rows = await db
+        .select()
+        .from(schema.payments)
+        .orderBy(desc(schema.payments.id));
+      const clientRows = await db.select().from(schema.clients);
+      const quoteRows = await db.select().from(schema.quotations);
+      const invoiceRows = await db.select().from(schema.invoices);
+      const clientById = new Map(clientRows.map((c) => [c.id, c]));
+      const quoteById = new Map(quoteRows.map((q) => [q.id, q]));
+      const invoiceById = new Map(invoiceRows.map((i) => [i.id, i]));
+      return {
+        payments: rows
+          .filter((p) => !args.clientId || p.clientId === args.clientId)
+          .map((p) => ({
+            id: p.id,
+            clientId: p.clientId,
+            clientName: clientById.get(p.clientId)?.name ?? "—",
+            quotationId: p.quotationId,
+            quotationSerial: p.quotationId
+              ? (quoteById.get(p.quotationId)?.serial ?? "")
+              : "",
+            invoiceId: p.invoiceId,
+            invoiceSerial: p.invoiceId
+              ? (invoiceById.get(p.invoiceId)?.serial ?? "")
+              : "",
+            amount: p.amount,
+            kind: p.kind,
+            note: p.note,
+            createdByName: p.createdByName,
+            createdAt: p.createdAt.toISOString(),
+          })),
+      };
+    },
+  }),
+
+  deletePayment: defineAction({
+    description:
+      "Deletes a payment recorded in error; its ledger journal is reversed so the trial balance stays balanced.",
+    request: z.object({ token: tokenField, id: z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["finance_approval", "accounts"]);
+      const rows = await db
+        .select()
+        .from(schema.payments)
+        .where(eq(schema.payments.id, args.id));
+      const payment = rows[0];
+      if (payment && payment.kind === "settlement") {
+        // Reverse the original posting: swap debit/credit on its journal lines.
+        const original = await db
+          .select()
+          .from(schema.journalEntries)
+          .where(
+            and(
+              eq(schema.journalEntries.refType, "payment"),
+              eq(schema.journalEntries.refId, payment.id),
+            ),
+          );
+        for (const line of original) {
+          await db.insert(schema.journalEntries).values({
+            entryDate: todayStrServer(),
+            description: `عكس قيد — حذف دفعة رقم ${payment.id}`,
+            accountCode: line.accountCode,
+            accountName: line.accountName,
+            debit: line.credit,
+            credit: line.debit,
+            refType: "payment_reversal",
+            refId: payment.id,
+            createdBy: caller.id,
+          });
+        }
+      }
+      await db.delete(schema.payments).where(eq(schema.payments.id, args.id));
+      await audit(db, caller.id, caller.username, "delete_payment", `حذف دفعة رقم ${args.id}${payment?.kind === "settlement" ? " — عُكس قيدها المحاسبي" : ""}`);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  // -------------------------------------------------------------- accounts dashboard
+  getAccountsSummary: defineAction({
+    description:
+      "Financial dashboard: bank/cash balances, income, expenses, net, monthly performance, expense distribution, recent entries and total client debts.",
+    request: z.object({ token: tokenField }),
+    response: z.object({
+      bankBalance: z.number(),
+      cashBalance: z.number(),
+      totalIncome: z.number(),
+      totalExpense: z.number(),
+      netProfit: z.number(),
+      collections: z.number(),
+      totalDebts: z.number(),
+      monthly: z.array(
+        z.object({ month: z.string(), income: z.number(), expense: z.number() }),
+      ),
+      expenseBreakdown: z.array(
+        z.object({ name: z.string(), value: z.number() }),
+      ),
+      recent: z.array(
+        z.object({
+          id: z.number(),
+          kind: z.string(),
+          account: z.string(),
+          amount: z.number(),
+          description: z.string(),
+          entryDate: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "accounts");
+      const settingsRows = await db
+        .select()
+        .from(schema.settings)
+        .where(eq(schema.settings.id, 1));
+      const s = settingsRows[0];
+      const entries = await db.select().from(schema.financeEntries);
+      const paymentRows = await db.select().from(schema.payments);
+      const sum = (
+        list: typeof entries,
+        kind: string,
+        account?: string,
+      ) =>
+        round2(
+          list
+            .filter((e) => e.kind === kind && (!account || e.account === account))
+            .reduce((t, e) => t + e.amount, 0),
+        );
+      const collections = round2(paymentRows.reduce((t, p) => t + p.amount, 0));
+      const bankBalance = round2(
+        (s?.openingBank ?? 0) + sum(entries, "income", "bank") - sum(entries, "expense", "bank"),
+      );
+      const cashBalance = round2(
+        (s?.openingCash ?? 0) +
+          sum(entries, "income", "cash") -
+          sum(entries, "expense", "cash") +
+          collections,
+      );
+      const totalIncome = round2(sum(entries, "income") + collections);
+      const totalExpense = sum(entries, "expense");
+      // Monthly performance for the last 6 months (entries + collections as income).
+      const monthlyMap = new Map<string, { income: number; expense: number }>();
+      const now = new Date();
+      for (let i = 5; i >= 0; i--) {
+        const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+        const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+        monthlyMap.set(key, { income: 0, expense: 0 });
+      }
+      for (const e of entries) {
+        const key = e.entryDate.slice(0, 7);
+        const bucket = monthlyMap.get(key);
+        if (!bucket) continue;
+        if (e.kind === "income") bucket.income += e.amount;
+        else bucket.expense += e.amount;
+      }
+      for (const p of paymentRows) {
+        const key = p.createdAt.toISOString().slice(0, 7);
+        const bucket = monthlyMap.get(key);
+        if (bucket) bucket.income += p.amount;
+      }
+      const byDesc = new Map<string, number>();
+      for (const e of entries.filter((x) => x.kind === "expense")) {
+        const key = e.description.trim() || "مصروفات أخرى";
+        byDesc.set(key, (byDesc.get(key) ?? 0) + e.amount);
+      }
+      // Total client debts (same computation as the trial balance).
+      const clientRows = await db.select().from(schema.clients);
+      const projectRows = await db.select().from(schema.projects);
+      const quoteRows = await db
+        .select()
+        .from(schema.quotations)
+        .where(eq(schema.quotations.status, "financially_approved"));
+      const returnRows = await db.select().from(schema.materialReturns);
+      const quoteItemRows = await db.select().from(schema.quotationItems);
+      const projectClient = new Map(projectRows.map((p) => [p.id, p.clientId]));
+      const itemById = new Map(quoteItemRows.map((i) => [i.id, i]));
+      const quoteById = new Map(quoteRows.map((q) => [q.id, q]));
+      let totalDebts = 0;
+      for (const c of clientRows) totalDebts += c.openingBalance;
+      for (const q of quoteRows) totalDebts += q.total;
+      for (const r of returnRows) {
+        const item = itemById.get(r.quotationItemId);
+        const quote = quoteById.get(r.quotationId);
+        if (item && quote) {
+          totalDebts -= r.qty * item.unitPrice * (1 + quote.taxRate / 100);
+        }
+      }
+      totalDebts = round2(totalDebts - collections);
+      void projectClient;
+      const recent = [...entries]
+        .sort((a, b) => b.id - a.id)
+        .slice(0, 8)
+        .map((e) => ({
+          id: e.id,
+          kind: e.kind,
+          account: e.account,
+          amount: e.amount,
+          description: e.description,
+          entryDate: e.entryDate,
+        }));
+      return {
+        bankBalance,
+        cashBalance,
+        totalIncome,
+        totalExpense,
+        netProfit: round2(totalIncome - totalExpense),
+        collections,
+        totalDebts,
+        monthly: [...monthlyMap.entries()].map(([month, v]) => ({
+          month,
+          income: round2(v.income),
+          expense: round2(v.expense),
+        })),
+        expenseBreakdown: [...byDesc.entries()]
+          .map(([name, value]) => ({ name, value: round2(value) }))
+          .sort((a, b) => b.value - a.value)
+          .slice(0, 6),
+        recent,
+      };
+    },
+  }),
+
+  // -------------------------------------------------------------- invoices & ledger
+  listInvoices: defineAction({
+    description:
+      "Lists official invoices (INV-0001…) issued at financial approval, with paid/remaining amounts and payment status.",
+    request: z.object({ token: tokenField }),
+    response: z.object({
+      invoices: z.array(
+        z.object({
+          id: z.number(),
+          serial: z.string(),
+          quotationId: z.number(),
+          quotationSerial: z.string(),
+          revision: z.string(),
+          projectSerial: z.string(),
+          projectType: z.string(),
+          clientId: z.number(),
+          clientName: z.string(),
+          clientPhone: z.string(),
+          subtotal: z.number(),
+          maintenanceAmount: z.number(),
+          taxRate: z.number(),
+          taxAmount: z.number(),
+          total: z.number(),
+          paid: z.number(),
+          remaining: z.number(),
+          status: z.string(),
+          createdAt: z.string(),
+          items: z.array(
+            z.object({
+              id: z.number(),
+              name: z.string(),
+              unit: z.string(),
+              qty: z.number(),
+              unitPrice: z.number(),
+            }),
+          ),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["finance_approval", "accounts", "reports"]);
+      const invoiceRows = await db
+        .select()
+        .from(schema.invoices)
+        .orderBy(desc(schema.invoices.id));
+      const quoteRows = await db.select().from(schema.quotations);
+      const projectRows = await db.select().from(schema.projects);
+      const clientRows = await db.select().from(schema.clients);
+      const itemRows = await db.select().from(schema.quotationItems);
+      const paymentRows = await db.select().from(schema.payments);
+      const quoteById = new Map(quoteRows.map((q) => [q.id, q]));
+      const projectById = new Map(projectRows.map((p) => [p.id, p]));
+      const clientById = new Map(clientRows.map((c) => [c.id, c]));
+      return {
+        invoices: invoiceRows.map((inv) => {
+          const quote = quoteById.get(inv.quotationId);
+          const project = projectById.get(inv.projectId);
+          const client = clientById.get(inv.clientId);
+          const paid = round2(
+            paymentRows
+              .filter((p) => p.invoiceId === inv.id)
+              .reduce((s, p) => s + p.amount, 0),
+          );
+          const remaining = round2(inv.total - paid);
+          return {
+            id: inv.id,
+            serial: inv.serial,
+            quotationId: inv.quotationId,
+            quotationSerial: quote?.serial ?? "",
+            revision: quote?.revision ?? "R1",
+            projectSerial: project?.serial ?? "",
+            projectType: project?.type ?? "",
+            clientId: inv.clientId,
+            clientName: client?.name ?? "—",
+            clientPhone: client?.phone ?? "",
+            subtotal: inv.subtotal,
+            maintenanceAmount: inv.maintenanceAmount,
+            taxRate: inv.taxRate,
+            taxAmount: inv.taxAmount,
+            total: inv.total,
+            paid,
+            remaining,
+            status: remaining <= 0 ? "paid" : paid > 0 ? "partial" : "unpaid",
+            createdAt: inv.createdAt.toISOString(),
+            items: itemRows
+              .filter((i) => i.quotationId === inv.quotationId)
+              .map((i) => ({
+                id: i.id,
+                name: i.name,
+                unit: i.unit,
+                qty: i.qty,
+                unitPrice: i.unitPrice,
+              })),
+          };
+        }),
+      };
+    },
+  }),
+
+  getLedger: defineAction({
+    description:
+      "Chart of accounts with per-account debit/credit totals (ledger trial balance, balanced when total debit = total credit) plus the latest journal entries.",
+    request: z.object({ token: tokenField }),
+    response: z.object({
+      accounts: z.array(
+        z.object({
+          code: z.string(),
+          name: z.string(),
+          type: z.string(),
+          debit: z.number(),
+          credit: z.number(),
+          balance: z.number(),
+        }),
+      ),
+      totalDebit: z.number(),
+      totalCredit: z.number(),
+      balanced: z.boolean(),
+      journal: z.array(
+        z.object({
+          id: z.number(),
+          entryDate: z.string(),
+          description: z.string(),
+          accountCode: z.string(),
+          accountName: z.string(),
+          debit: z.number(),
+          credit: z.number(),
+          refType: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "accounts");
+      await ensureAccounts(db);
+      const accountRows = await db
+        .select()
+        .from(schema.accounts)
+        .orderBy(asc(schema.accounts.code));
+      const journalRows = await db
+        .select()
+        .from(schema.journalEntries)
+        .orderBy(desc(schema.journalEntries.id));
+      const accounts = accountRows.map((a) => {
+        const lines = journalRows.filter((j) => j.accountCode === a.code);
+        const debit = round2(lines.reduce((s, j) => s + j.debit, 0));
+        const credit = round2(lines.reduce((s, j) => s + j.credit, 0));
+        return {
+          code: a.code,
+          name: a.name,
+          type: a.type,
+          debit,
+          credit,
+          balance: round2(debit - credit),
+        };
+      });
+      const totalDebit = round2(journalRows.reduce((s, j) => s + j.debit, 0));
+      const totalCredit = round2(journalRows.reduce((s, j) => s + j.credit, 0));
+      return {
+        accounts,
+        totalDebit,
+        totalCredit,
+        balanced: totalDebit === totalCredit,
+        journal: journalRows.slice(0, 200).map((j) => ({
+          id: j.id,
+          entryDate: j.entryDate,
+          description: j.description,
+          accountCode: j.accountCode,
+          accountName: j.accountName,
+          debit: j.debit,
+          credit: j.credit,
+          refType: j.refType,
+        })),
+      };
+    },
+  }),
+
+  createJournalEntry: defineAction({
+    description:
+      "Posts a manual balanced journal entry (one debit account, one credit account, equal amount).",
+    request: z.object({
+      token: tokenField,
+      debitCode: z.string().trim().min(1).max(20),
+      creditCode: z.string().trim().min(1).max(20),
+      amount: z.number().positive(),
+      description: z.string().trim().min(1).max(300),
+      entryDate: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/)
+        .optional(),
+    }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "accounts");
+      if (args.debitCode === args.creditCode) {
+        throw new Error("حساب المدين والدائن لا يمكن أن يكونا الحساب نفسه");
+      }
+      await ensureAccounts(db);
+      const accountRows = await db.select().from(schema.accounts);
+      const codes = new Set(accountRows.map((a) => a.code));
+      if (!codes.has(args.debitCode) || !codes.has(args.creditCode)) {
+        throw new Error("أحد الحسابين غير موجود في دليل الحسابات");
+      }
+      await postJournal(db, {
+        dateStr: args.entryDate ?? todayStrServer(),
+        description: args.description,
+        refType: "manual",
+        refId: null,
+        createdBy: caller.id,
+        lines: [
+          { accountCode: args.debitCode, debit: args.amount, credit: 0 },
+          { accountCode: args.creditCode, debit: 0, credit: args.amount },
+        ],
+      });
+      await audit(db, caller.id, caller.username, "create_journal", `قيد يومية يدوي: مدين ${args.debitCode} / دائن ${args.creditCode} بمبلغ ${args.amount} — ${args.description}`);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  listFinanceEntries: defineAction({
+    description: "Lists manual income/expense entries.",
+    request: z.object({ token: tokenField }),
+    response: z.object({
+      entries: z.array(
+        z.object({
+          id: z.number(),
+          kind: z.string(),
+          account: z.string(),
+          amount: z.number(),
+          description: z.string(),
+          entryDate: z.string(),
+          createdAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "accounts");
+      const rows = await db
+        .select()
+        .from(schema.financeEntries)
+        .orderBy(desc(schema.financeEntries.id));
+      return {
+        entries: rows.map((e) => ({
+          id: e.id,
+          kind: e.kind,
+          account: e.account,
+          amount: e.amount,
+          description: e.description,
+          entryDate: e.entryDate,
+          createdAt: e.createdAt.toISOString(),
+        })),
+      };
+    },
+  }),
+
+  createFinanceEntry: defineAction({
+    description: "Records a manual income or expense entry on the bank or cash account.",
+    request: z.object({
+      token: tokenField,
+      kind: z.enum(["income", "expense"]),
+      account: z.enum(["bank", "cash"]),
+      amount: z.number().positive(),
+      description: z.string().trim().min(1).max(300),
+      entryDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "accounts");
+      const inserted = await db
+        .insert(schema.financeEntries)
+        .values({
+          kind: args.kind,
+          account: args.account,
+          amount: args.amount,
+          description: args.description,
+          entryDate: args.entryDate,
+          createdBy: caller.id,
+        })
+        .returning({ id: schema.financeEntries.id });
+      const row = inserted[0];
+      if (!row) throw new Error("تعذّر تسجيل الحركة");
+      await audit(db, caller.id, caller.username, args.kind === "income" ? "create_income" : "create_expense", `${args.kind === "income" ? "إيراد" : "مصروف"} ${args.amount} — ${args.description}`);
+      ctx.invalidateQueries();
+      return { id: row.id };
+    },
+  }),
+
+  deleteFinanceEntry: defineAction({
+    description: "Deletes a manual finance entry recorded in error.",
+    request: z.object({ token: tokenField, id: z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "accounts");
+      await db
+        .delete(schema.financeEntries)
+        .where(eq(schema.financeEntries.id, args.id));
+      await audit(db, caller.id, caller.username, "delete_finance_entry", `حذف حركة مالية رقم ${args.id}`);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  // -------------------------------------------------------------- reports
+  getTrialBalance: defineAction({
+    description:
+      "Customer trial balance: per-client opening balance, approved debts, material returns, payments and closing balance, with totals.",
+    request: z.object({ token: tokenField }),
+    response: z.object({
+      rows: z.array(
+        z.object({
+          clientId: z.number(),
+          clientName: z.string(),
+          opening: z.number(),
+          debts: z.number(),
+          returns: z.number(),
+          payments: z.number(),
+          balance: z.number(),
+        }),
+      ),
+      totals: z.object({
+        opening: z.number(),
+        debts: z.number(),
+        returns: z.number(),
+        payments: z.number(),
+        balance: z.number(),
+      }),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "reports");
+      const clientRows = await db
+        .select()
+        .from(schema.clients)
+        .orderBy(asc(schema.clients.name));
+      const projectRows = await db.select().from(schema.projects);
+      const quoteRows = await db
+        .select()
+        .from(schema.quotations)
+        .where(eq(schema.quotations.status, "financially_approved"));
+      const itemRows = await db.select().from(schema.quotationItems);
+      const returnRows = await db.select().from(schema.materialReturns);
+      const paymentRows = await db.select().from(schema.payments);
+      const projectClient = new Map(projectRows.map((p) => [p.id, p.clientId]));
+      const itemById = new Map(itemRows.map((i) => [i.id, i]));
+      const quoteById = new Map(quoteRows.map((q) => [q.id, q]));
+      const rows = clientRows.map((c) => {
+        const debts = round2(
+          quoteRows
+            .filter((q) => projectClient.get(q.projectId) === c.id)
+            .reduce((s, q) => s + q.total, 0),
+        );
+        const returns = round2(
+          returnRows
+            .filter((r) => {
+              const q = quoteById.get(r.quotationId);
+              return q && projectClient.get(q.projectId) === c.id;
+            })
+            .reduce((s, r) => {
+              const item = itemById.get(r.quotationItemId);
+              const q = quoteById.get(r.quotationId);
+              if (!item || !q) return s;
+              return s + r.qty * item.unitPrice * (1 + q.taxRate / 100);
+            }, 0),
+        );
+        const payments = round2(
+          paymentRows
+            .filter((p) => p.clientId === c.id)
+            .reduce((s, p) => s + p.amount, 0),
+        );
+        const opening = round2(c.openingBalance);
+        return {
+          clientId: c.id,
+          clientName: c.name,
+          opening,
+          debts,
+          returns,
+          payments,
+          balance: round2(opening + debts - returns - payments),
+        };
+      });
+      const totals = rows.reduce(
+        (t, r) => ({
+          opening: round2(t.opening + r.opening),
+          debts: round2(t.debts + r.debts),
+          returns: round2(t.returns + r.returns),
+          payments: round2(t.payments + r.payments),
+          balance: round2(t.balance + r.balance),
+        }),
+        { opening: 0, debts: 0, returns: 0, payments: 0, balance: 0 },
+      );
+      return { rows, totals };
+    },
+  }),
+
+  getClientStatement: defineAction({
+    description:
+      "Analytical statement for one client: opening balance, approved quotations, returns and payments with a running balance.",
+    request: z.object({ token: tokenField, clientId: z.number().int().positive() }),
+    response: z.object({
+      client: z.object({
+        id: z.number(),
+        name: z.string(),
+        phone: z.string(),
+        openingBalance: z.number(),
+      }),
+      lines: z.array(
+        z.object({
+          date: z.string(),
+          description: z.string(),
+          debit: z.number(),
+          credit: z.number(),
+          balance: z.number(),
+        }),
+      ),
+      totalDebit: z.number(),
+      totalCredit: z.number(),
+      closingBalance: z.number(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "reports");
+      const clientRows = await db
+        .select()
+        .from(schema.clients)
+        .where(eq(schema.clients.id, args.clientId));
+      const client = clientRows[0];
+      if (!client) throw new Error("العميل غير موجود");
+      const projectRows = await db
+        .select()
+        .from(schema.projects)
+        .where(eq(schema.projects.clientId, args.clientId));
+      const projectIds = new Set(projectRows.map((p) => p.id));
+      const quoteRows = (
+        await db
+          .select()
+          .from(schema.quotations)
+          .where(eq(schema.quotations.status, "financially_approved"))
+      ).filter((q) => projectIds.has(q.projectId));
+      const quoteById = new Map(quoteRows.map((q) => [q.id, q]));
+      const itemRows = await db.select().from(schema.quotationItems);
+      const itemById = new Map(itemRows.map((i) => [i.id, i]));
+      const returnRows = (
+        await db.select().from(schema.materialReturns)
+      ).filter((r) => quoteById.has(r.quotationId));
+      const paymentRows = await db
+        .select()
+        .from(schema.payments)
+        .where(eq(schema.payments.clientId, args.clientId));
+      type Line = {
+        date: string;
+        description: string;
+        debit: number;
+        credit: number;
+        balance: number;
+        sortKey: number;
+      };
+      const raw: Line[] = [];
+      raw.push({
+        date: client.createdAt.toISOString(),
+        description: "رصيد افتتاحي",
+        debit: Math.max(client.openingBalance, 0),
+        credit: Math.max(-client.openingBalance, 0),
+        balance: 0,
+        sortKey: client.createdAt.getTime(),
+      });
+      for (const q of quoteRows) {
+        raw.push({
+          date: q.updatedAt.toISOString(),
+          description: `عرض سعر معتمد ماليًا ${q.serial}`,
+          debit: q.total,
+          credit: 0,
+          balance: 0,
+          sortKey: q.updatedAt.getTime(),
+        });
+      }
+      for (const r of returnRows) {
+        const item = itemById.get(r.quotationItemId);
+        const q = quoteById.get(r.quotationId);
+        if (!item || !q) continue;
+        raw.push({
+          date: r.createdAt.toISOString(),
+          description: `مرتجع مواد — ${item.name} (${q.serial})`,
+          debit: 0,
+          credit: round2(r.qty * item.unitPrice * (1 + q.taxRate / 100)),
+          balance: 0,
+          sortKey: r.createdAt.getTime(),
+        });
+      }
+      for (const p of paymentRows) {
+        raw.push({
+          date: p.createdAt.toISOString(),
+          description: p.kind === "advance" ? "دفعة مقدمة" : "سداد",
+          debit: 0,
+          credit: p.amount,
+          balance: 0,
+          sortKey: p.createdAt.getTime(),
+        });
+      }
+      raw.sort((a, b) => a.sortKey - b.sortKey);
+      let running = 0;
+      let totalDebit = 0;
+      let totalCredit = 0;
+      const lines = raw.map((l) => {
+        running = round2(running + l.debit - l.credit);
+        totalDebit = round2(totalDebit + l.debit);
+        totalCredit = round2(totalCredit + l.credit);
+        return {
+          date: l.date,
+          description: l.description,
+          debit: l.debit,
+          credit: l.credit,
+          balance: running,
+        };
+      });
+      return {
+        client: {
+          id: client.id,
+          name: client.name,
+          phone: client.phone,
+          openingBalance: client.openingBalance,
+        },
+        lines,
+        totalDebit,
+        totalCredit,
+        closingBalance: running,
+      };
+    },
+  }),
+
+  // -------------------------------------------------------------- HR
+  listEmployees: defineAction({
+    description: "Lists employees and their leaves.",
+    request: z.object({ token: tokenField }),
+    response: z.object({
+      employees: z.array(
+        z.object({
+          id: z.number(),
+          name: z.string(),
+          job: z.string(),
+          phone: z.string(),
+          leaves: z.array(
+            z.object({
+              id: z.number(),
+              fromDate: z.string(),
+              toDate: z.string(),
+              type: z.string(),
+              note: z.string(),
+            }),
+          ),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "hr");
+      const employeeRows = await db
+        .select()
+        .from(schema.employees)
+        .orderBy(asc(schema.employees.name));
+      const leaveRows = await db.select().from(schema.leaves);
+      return {
+        employees: employeeRows.map((e) => ({
+          id: e.id,
+          name: e.name,
+          job: e.job,
+          phone: e.phone,
+          leaves: leaveRows
+            .filter((l) => l.employeeId === e.id)
+            .map((l) => ({
+              id: l.id,
+              fromDate: l.fromDate,
+              toDate: l.toDate,
+              type: l.type,
+              note: l.note,
+            })),
+        })),
+      };
+    },
+  }),
+
+  createEmployee: defineAction({
+    description: "Adds an employee record.",
+    request: z.object({
+      token: tokenField,
+      name: z.string().trim().min(1).max(160),
+      job: z.string().max(120).default(""),
+      phone: z.string().max(30).default(""),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "hr");
+      const inserted = await db
+        .insert(schema.employees)
+        .values({ name: args.name, job: args.job, phone: args.phone })
+        .returning({ id: schema.employees.id });
+      const row = inserted[0];
+      if (!row) throw new Error("تعذّر إنشاء الموظف");
+      await audit(db, caller.id, caller.username, "create_employee", `موظف جديد: ${args.name}`);
+      ctx.invalidateQueries();
+      return { id: row.id };
+    },
+  }),
+
+  updateEmployee: defineAction({
+    description: "Edits an employee record.",
+    request: z.object({
+      token: tokenField,
+      id: z.number().int().positive(),
+      name: z.string().trim().min(1).max(160),
+      job: z.string().max(120).default(""),
+      phone: z.string().max(30).default(""),
+    }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "hr");
+      await db
+        .update(schema.employees)
+        .set({ name: args.name, job: args.job, phone: args.phone })
+        .where(eq(schema.employees.id, args.id));
+      await audit(db, caller.id, caller.username, "update_employee", `تعديل موظف: ${args.name}`);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  deleteEmployee: defineAction({
+    description: "Deletes an employee and their leave records.",
+    request: z.object({ token: tokenField, id: z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "hr");
+      await db.delete(schema.leaves).where(eq(schema.leaves.employeeId, args.id));
+      await db.delete(schema.employees).where(eq(schema.employees.id, args.id));
+      await audit(db, caller.id, caller.username, "delete_employee", `حذف موظف رقم ${args.id}`);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  createLeave: defineAction({
+    description: "Records an employee leave.",
+    request: z.object({
+      token: tokenField,
+      employeeId: z.number().int().positive(),
+      fromDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      toDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      type: z.string().max(60).default("سنوية"),
+      note: z.string().max(300).default(""),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "hr");
+      const inserted = await db
+        .insert(schema.leaves)
+        .values({
+          employeeId: args.employeeId,
+          fromDate: args.fromDate,
+          toDate: args.toDate,
+          type: args.type,
+          note: args.note,
+        })
+        .returning({ id: schema.leaves.id });
+      const row = inserted[0];
+      if (!row) throw new Error("تعذّر تسجيل الإجازة");
+      await audit(db, caller.id, caller.username, "create_leave", `إجازة ${args.type} من ${args.fromDate} إلى ${args.toDate}`);
+      ctx.invalidateQueries();
+      return { id: row.id };
+    },
+  }),
+
+  deleteLeave: defineAction({
+    description: "Deletes a leave record.",
+    request: z.object({ token: tokenField, id: z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "hr");
+      await db.delete(schema.leaves).where(eq(schema.leaves.id, args.id));
+      await audit(db, caller.id, caller.username, "delete_leave", `حذف إجازة رقم ${args.id}`);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  // -------------------------------------------------------------- notifications
+  listNotifications: defineAction({
+    description: "Lists the signed-in user's notifications, newest first.",
+    request: z.object({ token: tokenField }),
+    response: z.object({
+      notifications: z.array(
+        z.object({
+          id: z.number(),
+          title: z.string(),
+          body: z.string(),
+          read: z.boolean(),
+          createdAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "notifications");
+      const rows = await db
+        .select()
+        .from(schema.notifications)
+        .where(eq(schema.notifications.userId, caller.id))
+        .orderBy(desc(schema.notifications.id))
+        .limit(200);
+      return {
+        notifications: rows.map((n) => ({
+          id: n.id,
+          title: n.title,
+          body: n.body,
+          read: n.read,
+          createdAt: n.createdAt.toISOString(),
+        })),
+      };
+    },
+  }),
+
+  markNotificationRead: defineAction({
+    description: "Marks one notification as read.",
+    request: z.object({ token: tokenField, id: z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      await db
+        .update(schema.notifications)
+        .set({ read: true })
+        .where(
+          and(
+            eq(schema.notifications.id, args.id),
+            eq(schema.notifications.userId, caller.id),
+          ),
+        );
+      return { ok: true as const };
+    },
+  }),
+
+  markAllNotificationsRead: defineAction({
+    description: "Marks all of the signed-in user's notifications as read.",
+    request: z.object({ token: tokenField }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      await db
+        .update(schema.notifications)
+        .set({ read: true })
+        .where(eq(schema.notifications.userId, caller.id));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  // -------------------------------------------------------------- audit
+  listAudit: defineAction({
+    description:
+      "Control reports: every operation by every user with date and time, filterable by user, action, period and search text. The audit log cannot be deleted.",
+    request: z.object({
+      token: tokenField,
+      userId: z.number().int().positive().optional(),
+      action: z.string().max(60).optional(),
+      from: z.string().max(10).optional(),
+      to: z.string().max(10).optional(),
+      search: z.string().max(120).optional(),
+      limit: z.number().int().positive().max(1000).default(300),
+    }),
+    response: z.object({
+      entries: z.array(
+        z.object({
+          id: z.number(),
+          userId: z.number().nullable(),
+          userName: z.string(),
+          username: z.string(),
+          action: z.string(),
+          details: z.string(),
+          createdAt: z.string(),
+        }),
+      ),
+      users: z.array(z.object({ id: z.number(), fullName: z.string(), username: z.string() })),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "audit");
+      const userRows = await db.select().from(schema.users);
+      const userById = new Map(userRows.map((u) => [u.id, u]));
+      const rows = await db
+        .select()
+        .from(schema.auditLog)
+        .orderBy(desc(schema.auditLog.id))
+        .limit(5000);
+      const fromMs = args.from ? new Date(`${args.from}T00:00:00`).getTime() : null;
+      const toMs = args.to ? new Date(`${args.to}T23:59:59`).getTime() : null;
+      const search = args.search?.trim().toLowerCase() ?? "";
+      const filtered = rows.filter((r) => {
+        if (args.userId && r.userId !== args.userId) return false;
+        if (args.action && r.action !== args.action) return false;
+        const t = r.createdAt.getTime();
+        if (fromMs !== null && t < fromMs) return false;
+        if (toMs !== null && t > toMs) return false;
+        if (
+          search &&
+          !`${r.details} ${r.username} ${userById.get(r.userId ?? -1)?.fullName ?? ""}`
+            .toLowerCase()
+            .includes(search)
+        ) {
+          return false;
+        }
+        return true;
+      });
+      return {
+        entries: filtered.slice(0, args.limit).map((r) => ({
+          id: r.id,
+          userId: r.userId,
+          userName: r.userId ? (userById.get(r.userId)?.fullName ?? r.username) : r.username,
+          username: r.username,
+          action: r.action,
+          details: r.details,
+          createdAt: r.createdAt.toISOString(),
+        })),
+        users: userRows.map((u) => ({
+          id: u.id,
+          fullName: u.fullName,
+          username: u.username,
+        })),
+      };
+    },
+  }),
+
+  // -------------------------------------------------------------- dashboard
+  getDashboard: defineAction({
+    description:
+      "Dashboard: the numbered ten-stage workflow pipeline (١ الاستقبال … ١٠ الفاتورة) with per-stage counts, closed/rejected counts, pending approvals, totals and the caller's pending tasks.",
+    request: z.object({ token: tokenField }),
+    response: z.object({
+      clientsCount: z.number(),
+      projectsCount: z.number(),
+      stageCounts: z.object({
+        s1: z.number(),
+        s2: z.number(),
+        s3: z.number(),
+        s4: z.number(),
+        s5: z.number(),
+        s6: z.number(),
+        s7: z.number(),
+        s8: z.number(),
+        s9: z.number(),
+        s10: z.number(),
+        closed: z.number(),
+        rejected: z.number(),
+      }),
+      pendingGm: z.number(),
+      pendingFinancial: z.number(),
+      quotationsCount: z.number(),
+      totalDebts: z.number(),
+      myPendingTasks: z.number(),
+      unread: z.number(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "dashboard");
+      const projectRows = await db.select().from(schema.projects);
+      const quoteRows = await db.select().from(schema.quotations);
+      const clientRows = await db.select().from(schema.clients);
+      const assignmentRows = await db.select().from(schema.assignments);
+      const noteRows = await db
+        .select()
+        .from(schema.notifications)
+        .where(eq(schema.notifications.userId, caller.id));
+      // Ten-stage pipeline: each project/quotation is counted at its furthest
+      // reached stage. Stages 1–5 come from the project, 6–10 from its latest
+      // current (non-superseded) quotation.
+      const latestQuoteByProject = new Map<number, (typeof quoteRows)[number]>();
+      for (const q of [...quoteRows].sort((a, b) => a.id - b.id)) {
+        if (!q.supersededBy) latestQuoteByProject.set(q.projectId, q);
+      }
+      const stageOf = (p: (typeof projectRows)[number]): number => {
+        const q = latestQuoteByProject.get(p.id);
+        if (q) {
+          switch (q.status) {
+            case "draft":
+            case "sent":
+              return 6;
+            case "client_accepted":
+              return 7;
+            case "gm_approved":
+              return 8;
+            case "financially_approved":
+              return 10;
+            default:
+              break;
+          }
+        }
+        switch (p.status) {
+          case "new":
+            return 1;
+          case "assigned": {
+            const mine = assignmentRows.filter((a) => a.projectId === p.id);
+            return mine.some((a) => a.acceptedAt) ? 4 : 2;
+          }
+          case "inspection_sent":
+            return 4;
+          case "inspection_accepted":
+            return 5;
+          case "inspection_rejected":
+            return 2;
+          default:
+            return 1;
+        }
+      };
+      const stageCounts = {
+        s1: 0, s2: 0, s3: 0, s4: 0, s5: 0,
+        s6: 0, s7: 0, s8: 0, s9: 0, s10: 0,
+        closed: 0,
+        rejected: 0,
+      };
+      const disbRows = await db.select().from(schema.disbursements);
+      const allQuoteItems = await db.select().from(schema.quotationItems);
+      for (const p of projectRows) {
+        if (p.status === "completed") {
+          stageCounts.closed += 1;
+          continue;
+        }
+        if (p.status === "cancelled") {
+          stageCounts.rejected += 1;
+          continue;
+        }
+        const q = latestQuoteByProject.get(p.id);
+        if (q && (q.status === "client_rejected" || q.status === "gm_rejected")) {
+          stageCounts.rejected += 1;
+          continue;
+        }
+        let stage = stageOf(p);
+        // Stage 9: GM-approved quotation whose materials are fully disbursed
+        // but not yet financially approved (invoice = stage 10).
+        if (q && q.status === "gm_approved") {
+          const lines = allQuoteItems.filter((i) => i.quotationId === q.id);
+          const complete =
+            lines.length > 0 &&
+            lines.every(
+              (l) =>
+                disbRows
+                  .filter((d) => d.quotationItemId === l.id)
+                  .reduce((s, d) => s + d.qty, 0) >= l.qty,
+            );
+          if (complete) stage = 9;
+        }
+        // Stage 3: an assignment exists and at least one technician accepted.
+        if (stage === 4) {
+          const mine = assignmentRows.filter((a) => a.projectId === p.id);
+          const anyAccepted = mine.some((a) => a.acceptedAt);
+          if (anyAccepted && p.status === "assigned") stage = 3;
+        }
+        const key = `s${stage}` as keyof typeof stageCounts;
+        stageCounts[key] += 1;
+      }
+      const approvedQuotes = quoteRows.filter(
+        (q) => q.status === "financially_approved",
+      );
+      const itemRows = await db.select().from(schema.quotationItems);
+      const returnRows = await db.select().from(schema.materialReturns);
+      const paymentRows = await db.select().from(schema.payments);
+      const itemById = new Map(itemRows.map((i) => [i.id, i]));
+      const quoteById = new Map(approvedQuotes.map((q) => [q.id, q]));
+      let debts = clientRows.reduce((s, c) => s + c.openingBalance, 0);
+      debts += approvedQuotes.reduce((s, q) => s + q.total, 0);
+      for (const r of returnRows) {
+        const item = itemById.get(r.quotationItemId);
+        const q = quoteById.get(r.quotationId);
+        if (item && q) debts -= r.qty * item.unitPrice * (1 + q.taxRate / 100);
+      }
+      debts -= paymentRows.reduce((s, p) => s + p.amount, 0);
+      return {
+        clientsCount: clientRows.length,
+        projectsCount: projectRows.length,
+        stageCounts,
+        pendingGm: quoteRows.filter((q) => q.status === "client_accepted").length,
+        pendingFinancial: quoteRows.filter((q) => q.status === "gm_approved").length,
+        quotationsCount: quoteRows.length,
+        totalDebts: round2(debts),
+        myPendingTasks: assignmentRows.filter(
+          (a) => a.technicianId === caller.id && !a.acceptedAt,
+        ).length,
+        unread: noteRows.filter((n) => !n.read).length,
+      };
+    },
+  }),
+
+  // -------------------------------------------------------------- backup / restore / reset
+  backupData: defineAction({
+    description:
+      "Exports a full JSON backup of all business data (the audit log is intentionally excluded and is preserved on restore).",
+    request: z.object({ token: tokenField }),
+    response: z.object({ json: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "settings");
+      const data = {
+        version: 1,
+        exportedAt: new Date().toISOString(),
+        users: await db.select().from(schema.users),
+        clients: await db.select().from(schema.clients),
+        projects: await db.select().from(schema.projects),
+        assignments: await db.select().from(schema.assignments),
+        siteMedia: await db.select().from(schema.siteMedia),
+        items: await db.select().from(schema.items),
+        quotations: await db.select().from(schema.quotations),
+        quotationItems: await db.select().from(schema.quotationItems),
+        disbursements: await db.select().from(schema.disbursements),
+        materialReturns: await db.select().from(schema.materialReturns),
+        contracts: await db.select().from(schema.contracts),
+        payments: await db.select().from(schema.payments),
+        financeEntries: await db.select().from(schema.financeEntries),
+        employees: await db.select().from(schema.employees),
+        leaves: await db.select().from(schema.leaves),
+        notifications: await db.select().from(schema.notifications),
+        counters: await db.select().from(schema.counters),
+        accounts: await db.select().from(schema.accounts),
+        journalEntries: await db.select().from(schema.journalEntries),
+        invoices: await db.select().from(schema.invoices),
+        settings: await db.select().from(schema.settings),
+      };
+      await audit(db, caller.id, caller.username, "backup", "تنزيل نسخة احتياطية");
+      return { json: JSON.stringify(data) };
+    },
+  }),
+
+  restoreData: defineAction({
+    privileged: PRIV_HASH_VERIFY,
+    description:
+      "Restores a JSON backup, replacing all business data; the audit log is preserved. Requires the system-setup code.",
+    request: z.object({
+      token: tokenField,
+      code: z.string().min(1).max(40),
+      json: z.string().min(2).max(60_000_000),
+    }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "settings");
+      const settingsRows = await db
+        .select()
+        .from(schema.settings)
+        .where(eq(schema.settings.id, 1));
+      const s = settingsRows[0];
+      if (!s || !(await verifySecret(args.code, s.setupCodeHash))) {
+        throw new Error("رمز تهيئة النظام غير صحيح");
+      }
+      let data: Record<string, unknown>;
+      try {
+        const parsed: unknown = JSON.parse(args.json);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error("bad");
+        }
+        data = parsed as Record<string, unknown>;
+      } catch {
+        throw new Error("ملف النسخة الاحتياطية غير صالح");
+      }
+      const rowsOf = (key: string): Record<string, unknown>[] => {
+        const v = data[key];
+        return Array.isArray(v) ? (v as Record<string, unknown>[]) : [];
+      };
+      const revive = (row: Record<string, unknown>) => {
+        const out: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(row)) {
+          if (typeof v === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(v)) {
+            out[k] = new Date(v);
+          } else {
+            out[k] = v;
+          }
+        }
+        return out;
+      };
+      // Wipe business data (audit log preserved), then re-insert.
+      await db.delete(schema.notifications);
+      await db.delete(schema.leaves);
+      await db.delete(schema.employees);
+      await db.delete(schema.financeEntries);
+      await db.delete(schema.journalEntries);
+      await db.delete(schema.invoices);
+      await db.delete(schema.accounts);
+      await db.delete(schema.payments);
+      await db.delete(schema.contracts);
+      await db.delete(schema.materialReturns);
+      await db.delete(schema.disbursements);
+      await db.delete(schema.quotationItems);
+      await db.delete(schema.quotations);
+      await db.delete(schema.items);
+      await db.delete(schema.siteMedia);
+      await db.delete(schema.assignments);
+      await db.delete(schema.projects);
+      await db.delete(schema.clients);
+      await db.delete(schema.users);
+      await db.delete(schema.counters);
+      const insertAll = async (
+        table: typeof schema.clients,
+        key: string,
+      ) => {
+        for (const row of rowsOf(key)) {
+          await db
+            .insert(table as never)
+            .values(revive(row) as never);
+        }
+      };
+      await insertAll(schema.users as never, "users");
+      await insertAll(schema.clients as never, "clients");
+      await insertAll(schema.projects as never, "projects");
+      await insertAll(schema.assignments as never, "assignments");
+      await insertAll(schema.siteMedia as never, "siteMedia");
+      await insertAll(schema.items as never, "items");
+      await insertAll(schema.quotations as never, "quotations");
+      await insertAll(schema.quotationItems as never, "quotationItems");
+      await insertAll(schema.disbursements as never, "disbursements");
+      await insertAll(schema.materialReturns as never, "materialReturns");
+      await insertAll(schema.contracts as never, "contracts");
+      await insertAll(schema.payments as never, "payments");
+      await insertAll(schema.financeEntries as never, "financeEntries");
+      await insertAll(schema.employees as never, "employees");
+      await insertAll(schema.leaves as never, "leaves");
+      await insertAll(schema.notifications as never, "notifications");
+      await insertAll(schema.counters as never, "counters");
+      await insertAll(schema.accounts as never, "accounts");
+      await insertAll(schema.journalEntries as never, "journalEntries");
+      await insertAll(schema.invoices as never, "invoices");
+      const settingsBackup = rowsOf("settings")[0];
+      if (settingsBackup) {
+        const revived = revive(settingsBackup);
+        delete revived["id"];
+        await db
+          .update(schema.settings)
+          .set(revived as Partial<typeof schema.settings.$inferInsert>)
+          .where(eq(schema.settings.id, 1));
+      }
+      await ensureSeed(ctx, db);
+      await enforceAdminIntegrity(db);
+      await audit(db, caller.id, caller.username, "restore", "استعادة نسخة احتياطية");
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  resetSystem: defineAction({
+    privileged: PRIV_HASH_VERIFY,
+    description:
+      "System reset (تصفير النظام): permanently wipes all business data and user accounts, keeping company settings; the admin account returns to 1/1. Requires the system-setup code.",
+    request: z.object({
+      token: tokenField,
+      code: z.string().min(1).max(40),
+    }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "settings");
+      const settingsRows = await db
+        .select()
+        .from(schema.settings)
+        .where(eq(schema.settings.id, 1));
+      const s = settingsRows[0];
+      if (!s || !(await verifySecret(args.code, s.setupCodeHash))) {
+        await audit(db, caller.id, caller.username, "reset_failed", "محاولة تصفير برمز خاطئ");
+        throw new Error("رمز تهيئة النظام غير صحيح");
+      }
+      await db.delete(schema.notifications);
+      await db.delete(schema.leaves);
+      await db.delete(schema.employees);
+      await db.delete(schema.financeEntries);
+      await db.delete(schema.journalEntries);
+      await db.delete(schema.invoices);
+      await db.delete(schema.accounts);
+      await db.delete(schema.payments);
+      await db.delete(schema.contracts);
+      await db.delete(schema.materialReturns);
+      await db.delete(schema.disbursements);
+      await db.delete(schema.quotationItems);
+      await db.delete(schema.quotations);
+      await db.delete(schema.items);
+      await db.delete(schema.siteMedia);
+      await db.delete(schema.assignments);
+      await db.delete(schema.projects);
+      await db.delete(schema.clients);
+      await db.delete(schema.users);
+      await db.delete(schema.counters);
+      await db.delete(schema.auditLog);
+      await ensureSeed(ctx, db);
+      await audit(db, null, caller.username, "system_reset", `تصفير النظام بواسطة ${caller.fullName} — عادت الحسابات إلى مدير النظام 1/1 فقط`);
+      ctx.invalidateQueries();
+      return { ok: true as const };
     },
   }),
 };

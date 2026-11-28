@@ -1,183 +1,289 @@
-// نظام 1 — مخطط Drizzle لـ Neon Postgres.
-// مطابَق تمامًا لمخطط المساحة (SQLite) عمودًا بعمود، مع التحويلات التالية فقط:
-// - أسماء الجداول مسبوقة بـ nzm1_ حتى لا تتداخل مع أي جداول أخرى في قاعدة neondb.
-// - users.password (نص صريح في المساحة) ← users.password_hash (scrypt) + عمود rev لإبطال الجلسات.
-// - created_at / updated_at (أعداد ms في SQLite) ← timestamp في Postgres مع defaultNow().
-// جدول entries الخاص بالقالب محذوف (غير مستخدم في أي action).
-import { doublePrecision, integer, pgTable, real, serial, text, timestamp } from "drizzle-orm/pg-core";
+// Drizzle schema — النظام المدمج لإدارة المشاريع على Neon Postgres.
+// مطابَق لمخطط المساحة المدمجة (SQLite) عمودًا بعمود، مع التحويلات التالية فقط:
+// - أسماء الجداول مسبوقة بـ mrg_ حتى لا تتداخل مع kma_records أو mshry_records
+//   أو nzm1_* في قاعدة neondb نفسها.
+// - integer(timestamp_ms) ← timestamp مع defaultNow() (يعيد Date في JS كما قبل).
+// - integer(mode boolean) ← boolean (يعيد true/false في JS كما قبل).
+// - real ← doublePrecision (أدق للمبالغ والكميات).
+// - جدول sessions محذوف: المصادقة JWT + عمود rev في users (انظر api/actions.js).
+// - جدول entries الهيكلي من drizzle/0001 محذوف: أُسقط في 0002 ولم يُستخدم في
+//   أي أكشن (لا يوجد له export في مخطط المساحة أصلًا).
+import {
+  boolean,
+  doublePrecision,
+  integer,
+  pgTable,
+  serial,
+  text,
+  timestamp,
+} from "drizzle-orm/pg-core";
 
-export const users = pgTable("nzm1_users", {
+const ts = (name: string) => timestamp(name).defaultNow().notNull();
+
+// ---------------------------------------------------------------- users
+export const users = pgTable("mrg_users", {
   id: serial("id").primaryKey(),
   username: text("username").notNull().unique(),
   passwordHash: text("password_hash").notNull(),
-  name: text("name").notNull(),
-  role: text("role").notNull().default("gm"),
+  fullName: text("full_name").notNull(),
+  role: text("role").notNull(),
   phone: text("phone").notNull().default(""),
-  active: integer("active").notNull().default(1),
+  // JSON array of screen keys the user may open.
+  permissions: text("permissions").notNull().default("[]"),
+  active: boolean("active").notNull().default(true),
+  // Bumped on every edit; sessions carrying an older rev are rejected.
   rev: integer("rev").notNull().default(1),
-  createdAt: timestamp("created_at").defaultNow().notNull(),
+  createdAt: ts("created_at"),
 });
 
-export const clients = pgTable("nzm1_clients", {
+// ---------------------------------------------------------------- business
+export const clients = pgTable("mrg_clients", {
   id: serial("id").primaryKey(),
   name: text("name").notNull(),
   phone: text("phone").notNull().default(""),
-  city: text("city").notNull().default(""),
+  taxNumber: text("tax_number").notNull().default(""),
   address: text("address").notNull().default(""),
-  notes: text("notes").notNull().default(""),
-  createdAt: timestamp("created_at").defaultNow().notNull(),
+  openingBalance: doublePrecision("opening_balance").notNull().default(0),
+  createdAt: ts("created_at"),
 });
 
-export const projects = pgTable("nzm1_projects", {
+export const projects = pgTable("mrg_projects", {
   id: serial("id").primaryKey(),
-  number: text("number").notNull(),
-  clientId: integer("client_id"),
-  clientName: text("client_name").notNull(),
-  clientPhone: text("client_phone").notNull().default(""),
-  title: text("title").notNull(),
-  city: text("city").notNull().default(""),
+  serial: text("serial").notNull().unique(),
+  clientId: integer("client_id").notNull(),
+  type: text("type").notNull().default(""),
   address: text("address").notNull().default(""),
   description: text("description").notNull().default(""),
-  stage: text("stage").notNull().default("intake"),
-  technicianId: integer("technician_id"),
-  technicianName: text("technician_name").notNull().default(""),
-  managerNotes: text("manager_notes").notNull().default(""),
-  createdAt: timestamp("created_at").defaultNow().notNull(),
-  updatedAt: timestamp("updated_at").defaultNow().notNull(),
+  status: text("status").notNull().default("new"),
+  siteReport: text("site_report").notNull().default(""),
+  inspectionReason: text("inspection_reason").notNull().default(""),
+  decidedByName: text("decided_by_name").notNull().default(""),
+  decidedAt: timestamp("decided_at"),
+  createdBy: integer("created_by").notNull().default(0),
+  createdAt: ts("created_at"),
 });
 
-export const quotations = pgTable("nzm1_quotations", {
+export const assignments = pgTable("mrg_assignments", {
   id: serial("id").primaryKey(),
-  number: text("number").notNull(),
-  projectId: integer("project_id"),
-  clientName: text("client_name").notNull(),
-  title: text("title").notNull().default(""),
-  subtotal: doublePrecision("subtotal").notNull().default(0),
-  vatRate: doublePrecision("vat_rate").notNull().default(15),
-  vatAmount: doublePrecision("vat_amount").notNull().default(0),
-  total: doublePrecision("total").notNull().default(0),
-  status: text("status").notNull().default("draft"),
-  revision: text("revision").notNull().default("R1"),
-  hasMaintenance: integer("has_maintenance").notNull().default(0),
-  maintenanceAmount: doublePrecision("maintenance_amount").notNull().default(0),
-  notes: text("notes").notNull().default(""),
-  gmReason: text("gm_reason").notNull().default(""),
-  createdAt: timestamp("created_at").defaultNow().notNull(),
+  projectId: integer("project_id").notNull(),
+  technicianId: integer("technician_id").notNull(),
+  acceptedAt: timestamp("accepted_at"),
+  acceptedName: text("accepted_name").notNull().default(""),
+  createdAt: ts("created_at"),
 });
 
-export const quotationItems = pgTable("nzm1_quotation_items", {
+export const siteMedia = pgTable("mrg_site_media", {
+  id: serial("id").primaryKey(),
+  projectId: integer("project_id").notNull(),
+  // على Vercel لا يوجد مخزن blobs كما في المساحة: يُحفظ الملف نفسه كـ data URL
+  // (data:<mime>;base64,...) في هذا العمود، وlistSiteMedia يعيده كرابط عرض.
+  blobKey: text("blob_key").notNull(),
+  kind: text("kind").notNull(),
+  fileName: text("file_name").notNull().default(""),
+  mimeType: text("mime_type").notNull().default(""),
+  uploadedBy: integer("uploaded_by").notNull().default(0),
+  uploadedByName: text("uploaded_by_name").notNull().default(""),
+  createdAt: ts("created_at"),
+});
+
+export const items = pgTable("mrg_items", {
+  id: serial("id").primaryKey(),
+  code: text("code").notNull().unique(),
+  name: text("name").notNull(),
+  unit: text("unit").notNull().default("حبة"),
+  salePrice: doublePrecision("sale_price").notNull().default(0),
+  costPrice: doublePrecision("cost_price").notNull().default(0),
+  stock: doublePrecision("stock").notNull().default(0),
+  createdAt: ts("created_at"),
+});
+
+export const quotations = pgTable("mrg_quotations", {
+  id: serial("id").primaryKey(),
+  serial: text("serial").notNull().unique(),
+  // Revision label shown beside the serial: R1 for the original, R2, R3…
+  revision: text("revision").notNull().default("R1"),
+  // Id of the newer revision that replaced this one (null = current).
+  supersededBy: integer("superseded_by"),
+  projectId: integer("project_id").notNull(),
+  status: text("status").notNull().default("draft"),
+  taxRate: doublePrecision("tax_rate").notNull().default(15),
+  subtotal: doublePrecision("subtotal").notNull().default(0),
+  maintenanceIncluded: boolean("maintenance_included").notNull().default(false),
+  maintenanceType: text("maintenance_type").notNull().default(""),
+  maintenanceAmount: doublePrecision("maintenance_amount").notNull().default(0),
+  maintenanceMonths: integer("maintenance_months").notNull().default(0),
+  taxAmount: doublePrecision("tax_amount").notNull().default(0),
+  total: doublePrecision("total").notNull().default(0),
+  clientNote: text("client_note").notNull().default(""),
+  gmReason: text("gm_reason").notNull().default(""),
+  createdBy: integer("created_by").notNull().default(0),
+  createdAt: ts("created_at"),
+  updatedAt: ts("updated_at"),
+});
+
+export const quotationItems = pgTable("mrg_quotation_items", {
   id: serial("id").primaryKey(),
   quotationId: integer("quotation_id").notNull(),
-  description: text("description").notNull(),
-  qty: real("qty").notNull().default(1),
+  itemId: integer("item_id"),
+  name: text("name").notNull(),
+  unit: text("unit").notNull().default(""),
+  qty: doublePrecision("qty").notNull().default(0),
   unitPrice: doublePrecision("unit_price").notNull().default(0),
-  total: doublePrecision("total").notNull().default(0),
 });
 
-export const materialIssues = pgTable("nzm1_material_issues", {
+export const disbursements = pgTable("mrg_disbursements", {
   id: serial("id").primaryKey(),
-  projectId: integer("project_id"),
+  quotationId: integer("quotation_id").notNull(),
+  quotationItemId: integer("quotation_item_id").notNull(),
+  qty: doublePrecision("qty").notNull(),
+  createdBy: integer("created_by").notNull().default(0),
+  createdByName: text("created_by_name").notNull().default(""),
+  createdAt: ts("created_at"),
+});
+
+export const materialReturns = pgTable("mrg_material_returns", {
+  id: serial("id").primaryKey(),
+  quotationId: integer("quotation_id").notNull(),
+  quotationItemId: integer("quotation_item_id").notNull(),
+  qty: doublePrecision("qty").notNull(),
+  note: text("note").notNull().default(""),
+  createdBy: integer("created_by").notNull().default(0),
+  createdByName: text("created_by_name").notNull().default(""),
+  createdAt: ts("created_at"),
+});
+
+export const contracts = pgTable("mrg_contracts", {
+  id: serial("id").primaryKey(),
+  serial: text("serial").notNull().unique(),
   quotationId: integer("quotation_id"),
-  itemName: text("item_name").notNull(),
-  orderedQty: real("ordered_qty").notNull().default(0),
-  issuedQty: real("issued_qty").notNull().default(0),
-  returnedQty: real("returned_qty").notNull().default(0),
-  createdAt: timestamp("created_at").defaultNow().notNull(),
+  projectId: integer("project_id"),
+  type: text("type").notNull().default("عقد صيانة"),
+  title: text("title").notNull().default(""),
+  status: text("status").notNull().default("prepared"),
+  autoCreated: boolean("auto_created").notNull().default(false),
+  createdAt: ts("created_at"),
 });
 
-export const materialReturns = pgTable("nzm1_material_returns", {
+export const payments = pgTable("mrg_payments", {
   id: serial("id").primaryKey(),
-  projectId: integer("project_id"),
-  clientName: text("client_name").notNull().default(""),
-  itemName: text("item_name").notNull(),
-  qty: real("qty").notNull().default(0),
-  unitPrice: doublePrecision("unit_price").notNull().default(0),
-  total: doublePrecision("total").notNull().default(0),
-  notes: text("notes").notNull().default(""),
-  createdAt: timestamp("created_at").defaultNow().notNull(),
-});
-
-export const invoices = pgTable("nzm1_invoices", {
-  id: serial("id").primaryKey(),
-  number: text("number").notNull(),
-  projectId: integer("project_id"),
+  clientId: integer("client_id").notNull(),
   quotationId: integer("quotation_id"),
-  clientName: text("client_name").notNull(),
-  subtotal: doublePrecision("subtotal").notNull().default(0),
-  vatAmount: doublePrecision("vat_amount").notNull().default(0),
-  total: doublePrecision("total").notNull().default(0),
-  paid: doublePrecision("paid").notNull().default(0),
-  status: text("status").notNull().default("unpaid"),
-  createdAt: timestamp("created_at").defaultNow().notNull(),
-});
-
-export const payments = pgTable("nzm1_payments", {
-  id: serial("id").primaryKey(),
-  projectId: integer("project_id"),
   invoiceId: integer("invoice_id"),
-  clientName: text("client_name").notNull().default(""),
-  amount: doublePrecision("amount").notNull().default(0),
-  kind: text("kind").notNull().default("collection"),
-  method: text("method").notNull().default("تحويل بنكي"),
-  notes: text("notes").notNull().default(""),
-  dateStr: text("date_str").notNull().default(""),
-  createdAt: timestamp("created_at").defaultNow().notNull(),
+  amount: doublePrecision("amount").notNull(),
+  kind: text("kind").notNull().default("settlement"),
+  note: text("note").notNull().default(""),
+  createdBy: integer("created_by").notNull().default(0),
+  createdByName: text("created_by_name").notNull().default(""),
+  createdAt: ts("created_at"),
 });
 
-export const contracts = pgTable("nzm1_contracts", {
+export const financeEntries = pgTable("mrg_finance_entries", {
   id: serial("id").primaryKey(),
-  number: text("number").notNull(),
-  projectId: integer("project_id"),
-  clientName: text("client_name").notNull().default(""),
-  title: text("title").notNull().default("عقد صيانة"),
-  amount: doublePrecision("amount").notNull().default(0),
-  startDate: text("start_date").notNull().default(""),
-  endDate: text("end_date").notNull().default(""),
-  status: text("status").notNull().default("active"),
-  createdAt: timestamp("created_at").defaultNow().notNull(),
+  kind: text("kind").notNull(),
+  account: text("account").notNull().default("bank"),
+  amount: doublePrecision("amount").notNull(),
+  description: text("description").notNull().default(""),
+  entryDate: text("entry_date").notNull(),
+  createdBy: integer("created_by").notNull().default(0),
+  createdAt: ts("created_at"),
 });
 
-export const accounts = pgTable("nzm1_accounts", {
+export const employees = pgTable("mrg_employees", {
+  id: serial("id").primaryKey(),
+  name: text("name").notNull(),
+  job: text("job").notNull().default(""),
+  phone: text("phone").notNull().default(""),
+  createdAt: ts("created_at"),
+});
+
+export const leaves = pgTable("mrg_leaves", {
+  id: serial("id").primaryKey(),
+  employeeId: integer("employee_id").notNull(),
+  fromDate: text("from_date").notNull(),
+  toDate: text("to_date").notNull(),
+  type: text("type").notNull().default("سنوية"),
+  note: text("note").notNull().default(""),
+  createdAt: ts("created_at"),
+});
+
+export const notifications = pgTable("mrg_notifications", {
+  id: serial("id").primaryKey(),
+  userId: integer("user_id").notNull(),
+  title: text("title").notNull(),
+  body: text("body").notNull().default(""),
+  read: boolean("read").notNull().default(false),
+  createdAt: ts("created_at"),
+});
+
+export const auditLog = pgTable("mrg_audit_log", {
+  id: serial("id").primaryKey(),
+  userId: integer("user_id"),
+  username: text("username").notNull().default(""),
+  action: text("action").notNull(),
+  details: text("details").notNull().default(""),
+  createdAt: ts("created_at"),
+});
+
+export const settings = pgTable("mrg_settings", {
+  id: integer("id").primaryKey(),
+  companyName: text("company_name").notNull().default("شركة بصمة المشاعر المتطورة"),
+  ownerName: text("owner_name").notNull().default(""),
+  ownerPhone: text("owner_phone").notNull().default(""),
+  taxNumber: text("tax_number").notNull().default(""),
+  crNumber: text("cr_number").notNull().default("4031264916"),
+  city: text("city").notNull().default(""),
+  district: text("district").notNull().default(""),
+  street: text("street").notNull().default(""),
+  building: text("building").notNull().default(""),
+  postalCode: text("postal_code").notNull().default(""),
+  subNumber: text("sub_number").notNull().default(""),
+  currency: text("currency").notNull().default("ر.س"),
+  taxRate: doublePrecision("tax_rate").notNull().default(15),
+  setupCodeHash: text("setup_code_hash").notNull().default(""),
+  openingBank: doublePrecision("opening_bank").notNull().default(0),
+  openingCash: doublePrecision("opening_cash").notNull().default(0),
+});
+
+export const counters = pgTable("mrg_counters", {
+  name: text("name").primaryKey(),
+  value: integer("value").notNull().default(0),
+});
+
+// ------------------------------------------------------- ledger (merged from نظام 1)
+export const accounts = pgTable("mrg_accounts", {
   id: serial("id").primaryKey(),
   code: text("code").notNull().unique(),
   name: text("name").notNull(),
   type: text("type").notNull().default("asset"),
+  createdAt: ts("created_at"),
 });
 
-export const journal = pgTable("nzm1_journal", {
+export const journalEntries = pgTable("mrg_journal_entries", {
   id: serial("id").primaryKey(),
-  dateStr: text("date_str").notNull().default(""),
-  description: text("description").notNull(),
+  entryDate: text("entry_date").notNull(),
+  description: text("description").notNull().default(""),
   accountCode: text("account_code").notNull(),
   accountName: text("account_name").notNull().default(""),
   debit: doublePrecision("debit").notNull().default(0),
   credit: doublePrecision("credit").notNull().default(0),
-  projectId: integer("project_id"),
+  // invoice | payment | return | manual
   refType: text("ref_type").notNull().default(""),
-  createdAt: timestamp("created_at").defaultNow().notNull(),
+  refId: integer("ref_id"),
+  createdBy: integer("created_by").notNull().default(0),
+  createdAt: ts("created_at"),
 });
 
-export const visits = pgTable("nzm1_visits", {
+export const invoices = pgTable("mrg_invoices", {
   id: serial("id").primaryKey(),
+  serial: text("serial").notNull().unique(),
+  quotationId: integer("quotation_id").notNull().unique(),
   projectId: integer("project_id").notNull(),
-  technicianName: text("technician_name").notNull().default(""),
-  findings: text("findings").notNull().default(""),
-  recommendation: text("recommendation").notNull().default(""),
-  createdAt: timestamp("created_at").defaultNow().notNull(),
-});
-
-export const notifications = pgTable("nzm1_notifications", {
-  id: serial("id").primaryKey(),
-  title: text("title").notNull(),
-  body: text("body").notNull().default(""),
-  targetRole: text("target_role").notNull().default(""),
-  projectId: integer("project_id"),
-  isRead: integer("is_read").notNull().default(0),
-  createdAt: timestamp("created_at").defaultNow().notNull(),
-});
-
-export const settings = pgTable("nzm1_settings", {
-  id: serial("id").primaryKey(),
-  key: text("key").notNull().unique(),
-  value: text("value").notNull().default(""),
+  clientId: integer("client_id").notNull(),
+  subtotal: doublePrecision("subtotal").notNull().default(0),
+  maintenanceAmount: doublePrecision("maintenance_amount").notNull().default(0),
+  taxRate: doublePrecision("tax_rate").notNull().default(15),
+  taxAmount: doublePrecision("tax_amount").notNull().default(0),
+  total: doublePrecision("total").notNull().default(0),
+  createdBy: integer("created_by").notNull().default(0),
+  createdAt: ts("created_at"),
 });

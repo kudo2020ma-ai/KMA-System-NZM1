@@ -14,12 +14,16 @@ export interface ActionDefinition<Req extends z.ZodType = z.ZodType, Res extends
   request: Req;
   response: Res;
   handler: (ctx: Ctx, args: z.infer<Req>) => Promise<z.infer<Res>>;
+  description?: string;
+  privileged?: unknown;
 }
 
 export function defineAction<Req extends z.ZodType, Res extends z.ZodType>(spec: {
   request: Req;
   response: Res;
   handler: (ctx: Ctx, args: z.infer<Req>) => Promise<z.infer<Res>>;
+  description?: string;
+  privileged?: unknown;
 }): ActionDefinition<Req, Res> {
   return spec;
 }
