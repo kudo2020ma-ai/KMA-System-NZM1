@@ -136,6 +136,7 @@ CREATE TABLE IF NOT EXISTS mrg_contracts (
   serial TEXT NOT NULL UNIQUE,
   quotation_id INTEGER,
   project_id INTEGER,
+  rep_id INTEGER,
   type TEXT NOT NULL DEFAULT 'عقد صيانة',
   title TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'prepared',
@@ -278,3 +279,52 @@ CREATE INDEX IF NOT EXISTS idx_mrg_invoices_client ON mrg_invoices (client_id);
 CREATE INDEX IF NOT EXISTS idx_mrg_journal_account ON mrg_journal_entries (account_code);
 CREATE INDEX IF NOT EXISTS idx_mrg_payments_invoice ON mrg_payments (invoice_id);
 CREATE INDEX IF NOT EXISTS idx_mrg_notifications_user ON mrg_notifications (user_id);
+CREATE INDEX IF NOT EXISTS idx_mrg_contracts_rep ON mrg_contracts (rep_id);
+
+-- المناديب (حرف المندوب يحدد رقم العقد: س-{الحرف}/{سنة هجرية}/{تسلسل})
+CREATE TABLE IF NOT EXISTS mrg_reps (
+  id SERIAL PRIMARY KEY,
+  letter TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  mobile TEXT NOT NULL DEFAULT '',
+  national_id TEXT NOT NULL DEFAULT '',
+  city TEXT NOT NULL DEFAULT '',
+  district TEXT NOT NULL DEFAULT '',
+  street TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- قوالب عقود Word (.docx) يرفعها صاحب النظام؛ الملف نفسه كـ data URL
+CREATE TABLE IF NOT EXISTS mrg_contract_templates (
+  id SERIAL PRIMARY KEY,
+  name TEXT NOT NULL,
+  contract_type TEXT NOT NULL DEFAULT '',
+  file_name TEXT NOT NULL DEFAULT '',
+  file_data TEXT NOT NULL DEFAULT '',
+  is_default BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- تواريخ العقد بالهجري (تحدد الزيارات الشهرية)
+ALTER TABLE mrg_contracts ADD COLUMN IF NOT EXISTS start_date_hijri TEXT NOT NULL DEFAULT '';
+ALTER TABLE mrg_contracts ADD COLUMN IF NOT EXISTS end_date_hijri TEXT NOT NULL DEFAULT '';
+
+-- الزيارات الشهرية: زيارة مجدولة لكل عقد (scheduled → notified_secretariat
+-- → notified_pm → assigned → accepted → done، مع rejected عند رفض الفني)
+CREATE TABLE IF NOT EXISTS mrg_visits (
+  id SERIAL PRIMARY KEY,
+  contract_id INTEGER NOT NULL,
+  visit_no INTEGER NOT NULL,
+  scheduled_date_hijri TEXT NOT NULL,
+  scheduled_date_gregorian DATE NOT NULL,
+  status TEXT NOT NULL DEFAULT 'scheduled',
+  technician_id INTEGER,
+  assignment_id INTEGER,
+  notes TEXT NOT NULL DEFAULT '',
+  quotation_id INTEGER,
+  notified_secretariat_at TIMESTAMPTZ,
+  notified_pm_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_mrg_visits_contract ON mrg_visits (contract_id);
+CREATE INDEX IF NOT EXISTS idx_mrg_visits_due ON mrg_visits (scheduled_date_gregorian);
