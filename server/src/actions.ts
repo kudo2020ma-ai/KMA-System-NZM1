@@ -14,8 +14,18 @@
 
 import { randomBytes } from "node:crypto";
 import { z } from "zod";
-import { and, asc, desc, eq } from "drizzle-orm";
+import { and, asc, desc, eq, ne, sql } from "drizzle-orm";
 import * as schema from "./schema";
+import { formatContractSerial, hijriYearYY } from "./contract-serial";
+import {
+  addHijriMonths,
+  computeVisitDates,
+  formatHijriDate,
+  isVisitDue,
+  normalizeHijriInput,
+  parseHijriToGregorian,
+} from "./visits-schedule";
+import { validateTemplateUpload } from "./contract-templates";
 import { defineAction, type Ctx } from "./define-action";
 // @ts-ignore — وحدة JS بلا أنواع؛ الإعلان في mrg-crypto.d.ts
 import { hashPassword, verifyPassword } from "../../api/mrg-crypto";
@@ -28,12 +38,14 @@ export const ALL_PERMISSIONS = [
   "dashboard",
   "projects",
   "clients",
+  "reps",
   "my_tasks",
   "quotations",
   "approval",
   "disbursement",
   "returns",
   "contracts",
+  "visits",
   "finance_approval",
   "accounts",
   "reports",
@@ -63,6 +75,7 @@ export const ROLE_DEFAULT_PERMISSIONS: Record<string, string[]> = {
     "dashboard",
     "projects",
     "clients",
+    "reps",
     "quotations",
     "approval",
     "finance_approval",
@@ -70,19 +83,23 @@ export const ROLE_DEFAULT_PERMISSIONS: Record<string, string[]> = {
     "reports",
     "notifications",
     "items",
+    "visits",
   ],
   projects_manager: [
     "dashboard",
     "projects",
     "clients",
+    "reps",
     "my_tasks",
     "quotations",
     "notifications",
     "items",
+    "visits",
   ],
   accounts: [
     "dashboard",
     "clients",
+    "reps",
     "disbursement",
     "returns",
     "finance_approval",
@@ -93,9 +110,9 @@ export const ROLE_DEFAULT_PERMISSIONS: Record<string, string[]> = {
     "users",
   ],
   storekeeper: ["disbursement", "returns", "notifications", "items"],
-  technician: ["my_tasks", "notifications"],
+  technician: ["my_tasks", "notifications", "visits"],
   hr: ["hr", "notifications"],
-  secretariat: ["contracts", "notifications"],
+  secretariat: ["contracts", "notifications", "visits"],
 };
 
 // ------------------------------------------------------------------ crypto
@@ -195,6 +212,10 @@ async function ensureSeed(ctx: Ctx, db: DB) {
     });
   }
   await ensureAccounts(db);
+  await ensureRepsSchema(db);
+  await ensureSeedRep(db);
+  await ensureTemplatesSchema(db);
+  await ensureVisitsSchema(db);
 }
 
 /** The account "1" is always the active system admin with full permissions. */
@@ -350,6 +371,253 @@ async function ensureAccounts(db: DB) {
   }
 }
 
+/** Creates mrg_visits (if missing) and the Hijri date columns on mrg_contracts. Idempotent. */
+async function ensureVisitsSchema(db: DB) {
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS mrg_visits (
+      id SERIAL PRIMARY KEY,
+      contract_id INTEGER NOT NULL,
+      visit_no INTEGER NOT NULL,
+      scheduled_date_hijri TEXT NOT NULL,
+      scheduled_date_gregorian DATE NOT NULL,
+      status TEXT NOT NULL DEFAULT 'scheduled',
+      technician_id INTEGER,
+      assignment_id INTEGER,
+      notes TEXT NOT NULL DEFAULT '',
+      quotation_id INTEGER,
+      notified_secretariat_at TIMESTAMPTZ,
+      notified_pm_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )`);
+  await db.execute(sql`
+    ALTER TABLE mrg_contracts ADD COLUMN IF NOT EXISTS start_date_hijri TEXT NOT NULL DEFAULT ''`);
+  await db.execute(sql`
+    ALTER TABLE mrg_contracts ADD COLUMN IF NOT EXISTS end_date_hijri TEXT NOT NULL DEFAULT ''`);
+  await db.execute(sql`
+    CREATE INDEX IF NOT EXISTS idx_mrg_visits_contract ON mrg_visits (contract_id)`);
+  await db.execute(sql`
+    CREATE INDEX IF NOT EXISTS idx_mrg_visits_due ON mrg_visits (scheduled_date_gregorian)`);
+}
+
+/**
+ * (إعادة) توليد زيارات عقد: تحذف زياراته التي ما زالت 'scheduled' فقط
+ * (المُشعَر بها أو المسندة أو المنجزة تبقى)، ثم تُدرج التواريخ المحسوبة
+ * من نوع العقد وتاريخي بدايته ونهايته الهجريين.
+ */
+async function generateVisitsForContract(db: DB, contractId: number) {
+  const rows = await db
+    .select()
+    .from(schema.contracts)
+    .where(eq(schema.contracts.id, contractId));
+  const contract = rows[0];
+  if (!contract) return;
+  await db
+    .delete(schema.visits)
+    .where(
+      and(
+        eq(schema.visits.contractId, contractId),
+        eq(schema.visits.status, "scheduled"),
+      ),
+    );
+  const dates = computeVisitDates(
+    contract.startDateHijri,
+    contract.endDateHijri,
+    contract.type,
+  );
+  for (let i = 0; i < dates.length; i++) {
+    await db.insert(schema.visits).values({
+      contractId,
+      visitNo: i + 1,
+      scheduledDateHijri: dates[i].hijri,
+      scheduledDateGregorian: dates[i].gregorian,
+      status: "scheduled",
+      notes: "",
+    });
+  }
+}
+
+/** تواريخ عقد افتراضية: البداية اليوم هجريًا، والنهاية بعد N شهرًا هجريًا. */
+function defaultContractDates(maintenanceMonths: number): {
+  startDateHijri: string;
+  endDateHijri: string;
+} {
+  const start = formatHijriDate(new Date());
+  const months = maintenanceMonths > 0 ? maintenanceMonths : 12;
+  return {
+    startDateHijri: start,
+    endDateHijri: addHijriMonths(start, months) ?? start,
+  };
+}
+
+/** يتحقق من تاريخي عقد هجريين ويعيد نسختيهما المطبّعتين. */
+function validateContractDates(
+  startRaw: string | undefined,
+  endRaw: string | undefined,
+  fallbackMonths: number,
+): { startDateHijri: string; endDateHijri: string } {
+  if (startRaw === undefined && endRaw === undefined) {
+    return defaultContractDates(fallbackMonths);
+  }
+  const start = startRaw !== undefined ? normalizeHijriInput(startRaw) : null;
+  const end = endRaw !== undefined ? normalizeHijriInput(endRaw) : null;
+  if (startRaw !== undefined && !start) throw new Error("تاريخ هجري غير صحيح");
+  if (endRaw !== undefined && !end) throw new Error("تاريخ هجري غير صحيح");
+  const startDateHijri = start ?? defaultContractDates(fallbackMonths).startDateHijri;
+  const endDateHijri =
+    end ?? addHijriMonths(startDateHijri, fallbackMonths > 0 ? fallbackMonths : 12) ?? startDateHijri;
+  const startG = parseHijriToGregorian(startDateHijri);
+  const endG = parseHijriToGregorian(endDateHijri);
+  if (!startG || !endG || endG.getTime() < startG.getTime()) {
+    throw new Error("تاريخ نهاية العقد قبل تاريخ بدايته");
+  }
+  return { startDateHijri, endDateHijri };
+}
+
+async function getVisitOrThrow(db: DB, visitId: number) {
+  const rows = await db
+    .select()
+    .from(schema.visits)
+    .where(eq(schema.visits.id, visitId));
+  const visit = rows[0];
+  if (!visit) throw new Error("الزيارة غير موجودة");
+  return visit;
+}
+
+/** سياق الزيارة: عقدها ومشروعها وعميلها وعرض سعرها الأصلي. */
+async function getVisitContext(db: DB, visit: typeof schema.visits.$inferSelect) {
+  const contractRows = await db
+    .select()
+    .from(schema.contracts)
+    .where(eq(schema.contracts.id, visit.contractId));
+  const contract = contractRows[0];
+  const quoteRows = contract?.quotationId
+    ? await db
+        .select()
+        .from(schema.quotations)
+        .where(eq(schema.quotations.id, contract.quotationId))
+    : [];
+  const quotation = quoteRows[0];
+  const projectId = contract?.projectId ?? quotation?.projectId ?? null;
+  const projectRows = projectId
+    ? await db
+        .select()
+        .from(schema.projects)
+        .where(eq(schema.projects.id, projectId))
+    : [];
+  const project = projectRows[0];
+  const clientRows = project
+    ? await db
+        .select()
+        .from(schema.clients)
+        .where(eq(schema.clients.id, project.clientId))
+    : [];
+  return { contract, quotation, project, client: clientRows[0] };
+}
+
+/** Notify every active user holding the given role. */
+async function notifyRoleUsers(
+  db: DB,
+  role: string,
+  title: string,
+  body: string,
+  excludeUserId?: number,
+) {
+  const all = await db.select().from(schema.users);
+  const ids = all
+    .filter((u) => u.active && u.role === role && u.id !== excludeUserId)
+    .map((u) => u.id);
+  await notifyUsers(db, ids, title, body);
+}
+
+/** Creates mrg_reps (if missing) and the rep_id column on mrg_contracts. Idempotent. */
+async function ensureRepsSchema(db: DB) {
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS mrg_reps (
+      id SERIAL PRIMARY KEY,
+      letter TEXT NOT NULL UNIQUE,
+      name TEXT NOT NULL,
+      mobile TEXT NOT NULL DEFAULT '',
+      national_id TEXT NOT NULL DEFAULT '',
+      city TEXT NOT NULL DEFAULT '',
+      district TEXT NOT NULL DEFAULT '',
+      street TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )`);
+  await db.execute(sql`
+    ALTER TABLE mrg_contracts ADD COLUMN IF NOT EXISTS rep_id INTEGER`);
+  await db.execute(sql`
+    CREATE INDEX IF NOT EXISTS idx_mrg_contracts_rep ON mrg_contracts (rep_id)`);
+}
+
+/** Creates mrg_contract_templates (if missing). Idempotent. */
+async function ensureTemplatesSchema(db: DB) {
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS mrg_contract_templates (
+      id SERIAL PRIMARY KEY,
+      name TEXT NOT NULL,
+      contract_type TEXT NOT NULL DEFAULT '',
+      file_name TEXT NOT NULL DEFAULT '',
+      file_data TEXT NOT NULL DEFAULT '',
+      is_default BOOLEAN NOT NULL DEFAULT FALSE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )`);
+}
+
+/** Seeds the default rep (بصمة المشاعر، حرف س) once; never overwrites existing rows. */
+async function ensureSeedRep(db: DB) {
+  const existing = await db
+    .select()
+    .from(schema.reps)
+    .where(eq(schema.reps.letter, "س"));
+  if (existing[0]) return;
+  await db.insert(schema.reps).values({
+    letter: "س",
+    name: "بصمة المشاعر",
+    mobile: "",
+    nationalId: "",
+    city: "",
+    district: "",
+    street: "",
+  });
+}
+
+/**
+ * Next contract serial for a rep: س-{letter}/{Hijri yy}/{per-rep seq},
+ * counted via mrg_counters under REP-{repId} (same pattern as nextSerial),
+ * skipping any serial already used in mrg_contracts.
+ */
+async function nextRepSerial(
+  db: DB,
+  repId: number,
+  letter: string,
+): Promise<string> {
+  const counterName = `REP-${repId}`;
+  const rows = await db
+    .select()
+    .from(schema.counters)
+    .where(eq(schema.counters.name, counterName));
+  let value = (rows[0]?.value ?? 0) + 1;
+  let serial = formatContractSerial(letter, hijriYearYY(), value);
+  while (true) {
+    const used = await db
+      .select()
+      .from(schema.contracts)
+      .where(eq(schema.contracts.serial, serial));
+    if (!used[0]) break;
+    value += 1;
+    serial = formatContractSerial(letter, hijriYearYY(), value);
+  }
+  if (rows[0]) {
+    await db
+      .update(schema.counters)
+      .set({ value })
+      .where(eq(schema.counters.name, counterName));
+  } else {
+    await db.insert(schema.counters).values({ name: counterName, value });
+  }
+  return serial;
+}
+
 function todayStrServer(): string {
   const d = new Date();
   const m = String(d.getMonth() + 1).padStart(2, "0");
@@ -485,7 +753,7 @@ export const Actions = {
       fullName: z.string().trim().min(1).max(120),
       role: roleEnum,
       phone: z.string().max(30).default(""),
-      permissions: z.array(permEnum).max(18),
+      permissions: z.array(permEnum).max(20),
     }),
     response: z.object({ id: z.number() }),
     async handler(ctx, args) {
@@ -540,7 +808,7 @@ export const Actions = {
       fullName: z.string().trim().min(1).max(120),
       role: roleEnum,
       phone: z.string().max(30).default(""),
-      permissions: z.array(permEnum).max(18),
+      permissions: z.array(permEnum).max(20),
       active: z.boolean(),
       password: z.string().max(200).optional(),
     }),
@@ -924,6 +1192,355 @@ export const Actions = {
       }
       await db.delete(schema.clients).where(eq(schema.clients.id, args.id));
       await audit(db, caller.id, caller.username, "delete_client", `حذف عميل رقم ${args.id}`);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  // -------------------------------------------------------------- reps (المناديب)
+  listReps: defineAction({
+    description: "Lists reps with their contract count and next contract serial.",
+    request: z.object({ token: tokenField }),
+    response: z.object({
+      reps: z.array(
+        z.object({
+          id: z.number(),
+          letter: z.string(),
+          name: z.string(),
+          mobile: z.string(),
+          nationalId: z.string(),
+          city: z.string(),
+          district: z.string(),
+          street: z.string(),
+          contractCount: z.number(),
+          nextSerial: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["reps", "contracts"]);
+      await ensureRepsSchema(db);
+      const rows = await db
+        .select()
+        .from(schema.reps)
+        .orderBy(asc(schema.reps.name));
+      const contractRows = await db.select().from(schema.contracts);
+      const yy = hijriYearYY();
+      return {
+        reps: rows.map((r) => {
+          const contractCount = contractRows.filter(
+            (c) => c.repId === r.id,
+          ).length;
+          return {
+            id: r.id,
+            letter: r.letter,
+            name: r.name,
+            mobile: r.mobile,
+            nationalId: r.nationalId,
+            city: r.city,
+            district: r.district,
+            street: r.street,
+            contractCount,
+            nextSerial: formatContractSerial(r.letter, yy, contractCount + 1),
+          };
+        }),
+      };
+    },
+  }),
+
+  createRep: defineAction({
+    description: "Registers a new rep (مندوب) with a unique single Arabic letter.",
+    request: z.object({
+      token: tokenField,
+      letter: z
+        .string()
+        .trim()
+        .regex(/^[\u0621-\u064A]$/, "حرف المندوب حرف عربي واحد"),
+      name: z.string().trim().min(1).max(160),
+      mobile: z.string().max(30).default(""),
+      nationalId: z.string().max(30).default(""),
+      city: z.string().max(80).default(""),
+      district: z.string().max(80).default(""),
+      street: z.string().max(120).default(""),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["reps"]);
+      await ensureRepsSchema(db);
+      const existing = await db
+        .select()
+        .from(schema.reps)
+        .where(eq(schema.reps.letter, args.letter));
+      if (existing[0]) throw new Error("هذا الحرف مستخدم لمندوب آخر");
+      let inserted;
+      try {
+        inserted = await db
+          .insert(schema.reps)
+          .values({
+            letter: args.letter,
+            name: args.name,
+            mobile: args.mobile,
+            nationalId: args.nationalId,
+            city: args.city,
+            district: args.district,
+            street: args.street,
+          })
+          .returning({ id: schema.reps.id });
+      } catch (e) {
+        if (e instanceof Error && e.message.includes("duplicate key")) {
+          throw new Error("هذا الحرف مستخدم لمندوب آخر");
+        }
+        throw e;
+      }
+      const row = inserted[0];
+      if (!row) throw new Error("تعذّر إنشاء المندوب");
+      await audit(db, caller.id, caller.username, "create_rep", `مندوب جديد: ${args.name} (${args.letter})`);
+      ctx.invalidateQueries();
+      return { id: row.id };
+    },
+  }),
+
+  updateRep: defineAction({
+    description: "Edits a rep's data; the letter stays a unique single Arabic letter.",
+    request: z.object({
+      token: tokenField,
+      id: z.number().int().positive(),
+      letter: z
+        .string()
+        .trim()
+        .regex(/^[\u0621-\u064A]$/, "حرف المندوب حرف عربي واحد"),
+      name: z.string().trim().min(1).max(160),
+      mobile: z.string().max(30).default(""),
+      nationalId: z.string().max(30).default(""),
+      city: z.string().max(80).default(""),
+      district: z.string().max(80).default(""),
+      street: z.string().max(120).default(""),
+    }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["reps"]);
+      await ensureRepsSchema(db);
+      const clash = await db
+        .select()
+        .from(schema.reps)
+        .where(eq(schema.reps.letter, args.letter));
+      if (clash.some((r) => r.id !== args.id)) {
+        throw new Error("هذا الحرف مستخدم لمندوب آخر");
+      }
+      try {
+        await db
+          .update(schema.reps)
+          .set({
+            letter: args.letter,
+            name: args.name,
+            mobile: args.mobile,
+            nationalId: args.nationalId,
+            city: args.city,
+            district: args.district,
+            street: args.street,
+          })
+          .where(eq(schema.reps.id, args.id));
+      } catch (e) {
+        if (e instanceof Error && e.message.includes("duplicate key")) {
+          throw new Error("هذا الحرف مستخدم لمندوب آخر");
+        }
+        throw e;
+      }
+      await audit(db, caller.id, caller.username, "update_rep", `تعديل مندوب: ${args.name} (${args.letter})`);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  deleteRep: defineAction({
+    description: "Deletes a rep that has no contracts yet (delete protection).",
+    request: z.object({ token: tokenField, id: z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["reps"]);
+      await ensureRepsSchema(db);
+      const linked = await db
+        .select()
+        .from(schema.contracts)
+        .where(eq(schema.contracts.repId, args.id));
+      if (linked.length > 0) {
+        await audit(db, caller.id, caller.username, "delete_rep_denied", `محاولة حذف مندوب لديه عقود رقم ${args.id}`);
+        throw new Error("لا يمكن حذف مندوب لديه عقود مسجلة");
+      }
+      await db.delete(schema.reps).where(eq(schema.reps.id, args.id));
+      await audit(db, caller.id, caller.username, "delete_rep", `حذف مندوب رقم ${args.id}`);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  // -------------------------------------------------------------- contract templates (قوالب العقود)
+  listTemplates: defineAction({
+    description: "Lists contract Word templates (without file data).",
+    request: z.object({ token: tokenField }),
+    response: z.object({
+      templates: z.array(
+        z.object({
+          id: z.number(),
+          name: z.string(),
+          contractType: z.string(),
+          fileName: z.string(),
+          isDefault: z.boolean(),
+          createdAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["contracts"]);
+      await ensureTemplatesSchema(db);
+      const rows = await db
+        .select()
+        .from(schema.contractTemplates)
+        .orderBy(asc(schema.contractTemplates.name));
+      return {
+        templates: rows.map((t) => ({
+          id: t.id,
+          name: t.name,
+          contractType: t.contractType,
+          fileName: t.fileName,
+          isDefault: t.isDefault,
+          createdAt: t.createdAt.toISOString(),
+        })),
+      };
+    },
+  }),
+
+  getTemplate: defineAction({
+    description: "Returns one contract template with its full file data URL.",
+    request: z.object({ token: tokenField, id: z.number().int().positive() }),
+    response: z.object({
+      id: z.number(),
+      name: z.string(),
+      fileName: z.string(),
+      fileData: z.string(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["contracts"]);
+      await ensureTemplatesSchema(db);
+      const rows = await db
+        .select()
+        .from(schema.contractTemplates)
+        .where(eq(schema.contractTemplates.id, args.id));
+      const row = rows[0];
+      if (!row) throw new Error("القالب غير موجود");
+      return {
+        id: row.id,
+        name: row.name,
+        fileName: row.fileName,
+        fileData: row.fileData,
+      };
+    },
+  }),
+
+  uploadTemplate: defineAction({
+    description: "Uploads a ready-made contract Word (.docx) template.",
+    request: z.object({
+      token: tokenField,
+      name: z.string().trim().min(1).max(160),
+      contractType: z.union([
+        z.literal(""),
+        z.enum(["عقود صيانة", "عقود كاميرات", "عقود نظافة (مشهد)", "عقود مكافحة حشرات"]),
+      ]),
+      fileName: z.string().trim().min(1).max(200),
+      fileData: z.string().min(1),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["contracts"]);
+      await ensureTemplatesSchema(db);
+      const error = validateTemplateUpload({
+        fileName: args.fileName,
+        fileData: args.fileData,
+      });
+      if (error) throw new Error(error);
+      const inserted = await db
+        .insert(schema.contractTemplates)
+        .values({
+          name: args.name,
+          contractType: args.contractType,
+          fileName: args.fileName,
+          fileData: args.fileData,
+          isDefault: false,
+        })
+        .returning({ id: schema.contractTemplates.id });
+      const row = inserted[0];
+      if (!row) throw new Error("تعذّر رفع القالب");
+      await audit(db, caller.id, caller.username, "upload_template", `رفع قالب عقد: ${args.name}`);
+      ctx.invalidateQueries();
+      return { id: row.id };
+    },
+  }),
+
+  deleteTemplate: defineAction({
+    description: "Deletes a contract template (the default template is protected).",
+    request: z.object({ token: tokenField, id: z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["contracts"]);
+      await ensureTemplatesSchema(db);
+      const rows = await db
+        .select()
+        .from(schema.contractTemplates)
+        .where(eq(schema.contractTemplates.id, args.id));
+      const row = rows[0];
+      if (!row) throw new Error("القالب غير موجود");
+      if (row.isDefault) {
+        throw new Error("لا يمكن حذف القالب الافتراضي — عيّن قالبًا افتراضيًا آخر أولًا");
+      }
+      await db
+        .delete(schema.contractTemplates)
+        .where(eq(schema.contractTemplates.id, args.id));
+      await audit(db, caller.id, caller.username, "delete_template", `حذف قالب عقد رقم ${args.id}`);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  setDefaultTemplate: defineAction({
+    description: "Makes one contract template the default for generating contracts.",
+    request: z.object({ token: tokenField, id: z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["contracts"]);
+      await ensureTemplatesSchema(db);
+      const rows = await db
+        .select()
+        .from(schema.contractTemplates)
+        .where(eq(schema.contractTemplates.id, args.id));
+      const row = rows[0];
+      if (!row) throw new Error("القالب غير موجود");
+      await db
+        .update(schema.contractTemplates)
+        .set({ isDefault: false })
+        .where(ne(schema.contractTemplates.id, args.id));
+      await db
+        .update(schema.contractTemplates)
+        .set({ isDefault: true })
+        .where(eq(schema.contractTemplates.id, args.id));
+      await audit(db, caller.id, caller.username, "set_default_template", `تعيين قالب افتراضي: ${row.name}`);
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -2406,15 +3023,26 @@ export const Actions = {
                 .where(eq(schema.contracts.serial, s));
               return !!used[0];
             });
-            await db.insert(schema.contracts).values({
-              serial,
-              quotationId: args.id,
-              projectId: quotation.projectId,
-              type: "عقد صيانة",
-              title: `عقد صيانة ${quotation.maintenanceType || ""} — ${clientRows[0]?.name ?? ""} (${quotation.maintenanceMonths} شهر)`,
-              status: "prepared",
-              autoCreated: true,
-            });
+            // الزيارة الأولى = تاريخ التعميد؛ والنهاية بعد مدة الصيانة.
+            const dates = defaultContractDates(quotation.maintenanceMonths);
+            const insertedContract = await db
+              .insert(schema.contracts)
+              .values({
+                serial,
+                quotationId: args.id,
+                projectId: quotation.projectId,
+                type: "عقد صيانة",
+                title: `عقد صيانة ${quotation.maintenanceType || ""} — ${clientRows[0]?.name ?? ""} (${quotation.maintenanceMonths} شهر)`,
+                status: "prepared",
+                autoCreated: true,
+                startDateHijri: dates.startDateHijri,
+                endDateHijri: dates.endDateHijri,
+              })
+              .returning({ id: schema.contracts.id });
+            const contractRow = insertedContract[0];
+            if (contractRow) {
+              await generateVisitsForContract(db, contractRow.id);
+            }
           }
         }
         const title = "تم تعميد عرض السعر";
@@ -2716,6 +3344,11 @@ export const Actions = {
           type: z.string(),
           title: z.string(),
           status: z.string(),
+          startDateHijri: z.string(),
+          endDateHijri: z.string(),
+          repId: z.number().nullable(),
+          repName: z.string(),
+          repLetter: z.string(),
           autoCreated: z.boolean(),
           createdAt: z.string(),
         }),
@@ -2725,6 +3358,8 @@ export const Actions = {
       const db = ctx.db;
       const caller = await getAuth(ctx, args.token);
       requirePerm(caller, "contracts");
+      await ensureRepsSchema(db);
+      await ensureVisitsSchema(db);
       const contractRows = await db
         .select()
         .from(schema.contracts)
@@ -2732,9 +3367,11 @@ export const Actions = {
       const quoteRows = await db.select().from(schema.quotations);
       const projectRows = await db.select().from(schema.projects);
       const clientRows = await db.select().from(schema.clients);
+      const repRows = await db.select().from(schema.reps);
       const quoteById = new Map(quoteRows.map((q) => [q.id, q]));
       const projectById = new Map(projectRows.map((p) => [p.id, p]));
       const clientById = new Map(clientRows.map((c) => [c.id, c]));
+      const repById = new Map(repRows.map((r) => [r.id, r]));
       return {
         contracts: contractRows.map((c) => {
           const quote = c.quotationId ? quoteById.get(c.quotationId) : undefined;
@@ -2742,6 +3379,7 @@ export const Actions = {
             (c.projectId ? projectById.get(c.projectId) : undefined) ??
             (quote ? projectById.get(quote.projectId) : undefined);
           const client = project ? clientById.get(project.clientId) : undefined;
+          const rep = c.repId ? repById.get(c.repId) : undefined;
           return {
             id: c.id,
             serial: c.serial,
@@ -2752,6 +3390,11 @@ export const Actions = {
             type: c.type,
             title: c.title,
             status: c.status,
+            startDateHijri: c.startDateHijri,
+            endDateHijri: c.endDateHijri,
+            repId: c.repId ?? null,
+            repName: rep?.name ?? "",
+            repLetter: rep?.letter ?? "",
             autoCreated: c.autoCreated,
             createdAt: c.createdAt.toISOString(),
           };
@@ -2765,14 +3408,19 @@ export const Actions = {
     request: z.object({
       token: tokenField,
       quotationId: z.number().int().positive(),
-      type: z.string().trim().min(1).max(80),
+      repId: z.number().int().positive(),
+      type: z.enum(["عقود صيانة", "عقود كاميرات", "عقود نظافة (مشهد)", "عقود مكافحة حشرات"]),
       title: z.string().trim().min(1).max(300),
+      startDateHijri: z.string().max(20).optional(),
+      endDateHijri: z.string().max(20).optional(),
     }),
     response: z.object({ id: z.number(), serial: z.string() }),
     async handler(ctx, args) {
       const db = ctx.db;
       const caller = await getAuth(ctx, args.token);
       requirePerm(caller, "contracts");
+      await ensureRepsSchema(db);
+      await ensureVisitsSchema(db);
       const quoteRows = await db
         .select()
         .from(schema.quotations)
@@ -2782,27 +3430,57 @@ export const Actions = {
       if (quotation.status !== "gm_approved" && quotation.status !== "financially_approved") {
         throw new Error("تجهيز العقود يكون للعروض المعمّدة فقط");
       }
-      const serial = await nextSerial(db, "C", "C", async (s) => {
-        const used = await db
-          .select()
-          .from(schema.contracts)
-          .where(eq(schema.contracts.serial, s));
-        return !!used[0];
-      });
-      const inserted = await db
-        .insert(schema.contracts)
-        .values({
-          serial,
-          quotationId: args.quotationId,
-          projectId: quotation.projectId,
-          type: args.type,
-          title: args.title,
-          status: "prepared",
-          autoCreated: false,
-        })
-        .returning({ id: schema.contracts.id });
-      const row = inserted[0];
+      const dates = validateContractDates(
+        args.startDateHijri,
+        args.endDateHijri,
+        quotation.maintenanceMonths,
+      );
+      const repRows = await db
+        .select()
+        .from(schema.reps)
+        .where(eq(schema.reps.id, args.repId));
+      const rep = repRows[0];
+      if (!rep) throw new Error("المندوب غير موجود");
+      // رقم العقد الجديد س-{حرف المندوب}/{سنة هجرية}/{تسلسل}، مع إعادة
+      // المحاولة حتى 3 مرات عند تعارض الرقم الفريد.
+      let inserted: { id: number }[] | undefined;
+      let serial = "";
+      let lastError: unknown = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        serial = await nextRepSerial(db, rep.id, rep.letter);
+        try {
+          inserted = await db
+            .insert(schema.contracts)
+            .values({
+              serial,
+              quotationId: args.quotationId,
+              projectId: quotation.projectId,
+              repId: rep.id,
+              type: args.type,
+              title: args.title,
+              status: "prepared",
+              autoCreated: false,
+              startDateHijri: dates.startDateHijri,
+              endDateHijri: dates.endDateHijri,
+            })
+            .returning({ id: schema.contracts.id });
+          lastError = null;
+          break;
+        } catch (e) {
+          lastError = e;
+          if (
+            e instanceof Error &&
+            (e.message.includes("duplicate key") || e.message.includes("unique"))
+          ) {
+            continue;
+          }
+          throw e;
+        }
+      }
+      if (lastError) throw lastError;
+      const row = inserted?.[0];
       if (!row) throw new Error("تعذّر إنشاء العقد");
+      await generateVisitsForContract(db, row.id);
       await audit(db, caller.id, caller.username, "create_contract", `عقد جديد ${serial} لعرض السعر ${quotation.serial}`);
       ctx.invalidateQueries();
       return { id: row.id, serial };
@@ -2826,6 +3504,532 @@ export const Actions = {
         .set({ status: args.status })
         .where(eq(schema.contracts.id, args.id));
       await audit(db, caller.id, caller.username, "update_contract", `تحديث حالة عقد رقم ${args.id} إلى ${args.status}`);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  updateContractDates: defineAction({
+    description:
+      "Updates a contract's Hijri start/end dates and regenerates its scheduled (not yet started) visits.",
+    request: z.object({
+      token: tokenField,
+      contractId: z.number().int().positive(),
+      startDateHijri: z.string().max(20),
+      endDateHijri: z.string().max(20),
+    }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "contracts");
+      await ensureVisitsSchema(db);
+      const rows = await db
+        .select()
+        .from(schema.contracts)
+        .where(eq(schema.contracts.id, args.contractId));
+      const contract = rows[0];
+      if (!contract) throw new Error("العقد غير موجود");
+      const dates = validateContractDates(
+        args.startDateHijri,
+        args.endDateHijri,
+        0,
+      );
+      await db
+        .update(schema.contracts)
+        .set({
+          startDateHijri: dates.startDateHijri,
+          endDateHijri: dates.endDateHijri,
+        })
+        .where(eq(schema.contracts.id, args.contractId));
+      await generateVisitsForContract(db, args.contractId);
+      await audit(
+        db,
+        caller.id,
+        caller.username,
+        "update_contract_dates",
+        `تحديث تواريخ العقد ${contract.serial} إلى ${dates.startDateHijri} – ${dates.endDateHijri}`,
+      );
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  // -------------------------------------------------------------- monthly visits
+  listVisits: defineAction({
+    description:
+      "Lists monthly visits with contract, project, client and technician details; technicians see only their own visits.",
+    request: z.object({ token: tokenField }),
+    response: z.object({
+      visits: z.array(
+        z.object({
+          id: z.number(),
+          contractId: z.number(),
+          contractSerial: z.string(),
+          contractType: z.string(),
+          clientName: z.string(),
+          projectSerial: z.string(),
+          visitNo: z.number(),
+          scheduledDateHijri: z.string(),
+          scheduledDateGregorian: z.string(),
+          status: z.string(),
+          isDue: z.boolean(),
+          technicianId: z.number().nullable(),
+          technicianName: z.string(),
+          assignmentId: z.number().nullable(),
+          acceptedAt: z.string().nullable(),
+          acceptedName: z.string(),
+          notes: z.string(),
+          quotationId: z.number().nullable(),
+          quotationSerial: z.string(),
+          createdAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["visits"]);
+      await ensureVisitsSchema(db);
+      const visitRows = await db.select().from(schema.visits);
+      const contractRows = await db.select().from(schema.contracts);
+      const quoteRows = await db.select().from(schema.quotations);
+      const projectRows = await db.select().from(schema.projects);
+      const clientRows = await db.select().from(schema.clients);
+      const userRows = await db.select().from(schema.users);
+      const assignmentRows = await db.select().from(schema.assignments);
+      const contractById = new Map(contractRows.map((c) => [c.id, c]));
+      const quoteById = new Map(quoteRows.map((q) => [q.id, q]));
+      const projectById = new Map(projectRows.map((p) => [p.id, p]));
+      const clientById = new Map(clientRows.map((c) => [c.id, c]));
+      const userById = new Map(userRows.map((u) => [u.id, u]));
+      const assignmentById = new Map(assignmentRows.map((a) => [a.id, a]));
+      const isTechnician = caller.role === "technician";
+      const today = new Date();
+      const mapped = visitRows
+        .filter((v) => !isTechnician || v.technicianId === caller.id)
+        .map((v) => {
+          const contract = contractById.get(v.contractId);
+          const quote = contract?.quotationId
+            ? quoteById.get(contract.quotationId)
+            : undefined;
+          const project =
+            (contract?.projectId ? projectById.get(contract.projectId) : undefined) ??
+            (quote ? projectById.get(quote.projectId) : undefined);
+          const client = project ? clientById.get(project.clientId) : undefined;
+          const visitQuote = v.quotationId ? quoteById.get(v.quotationId) : undefined;
+          const assignment = v.assignmentId
+            ? assignmentById.get(v.assignmentId)
+            : undefined;
+          const due =
+            v.status === "scheduled" && isVisitDue(v.scheduledDateGregorian, today);
+          return {
+            id: v.id,
+            contractId: v.contractId,
+            contractSerial: contract?.serial ?? "—",
+            contractType: contract?.type ?? "",
+            clientName: client?.name ?? "—",
+            projectSerial: project?.serial ?? "",
+            visitNo: v.visitNo,
+            scheduledDateHijri: v.scheduledDateHijri,
+            scheduledDateGregorian: v.scheduledDateGregorian,
+            status: v.status,
+            isDue: due,
+            technicianId: v.technicianId ?? null,
+            technicianName: v.technicianId
+              ? (userById.get(v.technicianId)?.fullName ?? "—")
+              : "",
+            assignmentId: v.assignmentId ?? null,
+            acceptedAt: assignment?.acceptedAt
+              ? assignment.acceptedAt.toISOString()
+              : null,
+            acceptedName: assignment?.acceptedName ?? "",
+            notes: v.notes,
+            quotationId: v.quotationId ?? null,
+            quotationSerial: visitQuote?.serial ?? "",
+            createdAt: v.createdAt.toISOString(),
+            _dueSort: due ? 0 : 1,
+          };
+        })
+        .sort(
+          (a, b) =>
+            a._dueSort - b._dueSort ||
+            (a.scheduledDateGregorian < b.scheduledDateGregorian
+              ? -1
+              : a.scheduledDateGregorian > b.scheduledDateGregorian
+                ? 1
+                : a.id - b.id),
+        );
+      return {
+        visits: mapped.map(({ _dueSort: _d, ...v }) => v),
+      };
+    },
+  }),
+
+  notifySecretariat: defineAction({
+    description:
+      "Notifies the secretariat that a monthly visit is due so they can alert projects management.",
+    request: z.object({ token: tokenField, visitId: z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["visits"]);
+      const visit = await getVisitOrThrow(db, args.visitId);
+      if (visit.status !== "scheduled") {
+        throw new Error("هذه الزيارة أُشعر بها مسبقًا");
+      }
+      if (!isVisitDue(visit.scheduledDateGregorian)) {
+        throw new Error("الزيارة لم يحن موعدها بعد");
+      }
+      await db
+        .update(schema.visits)
+        .set({ status: "notified_secretariat", notifiedSecretariatAt: new Date() })
+        .where(eq(schema.visits.id, args.visitId));
+      const { contract, client } = await getVisitContext(db, visit);
+      await notifyRoleUsers(
+        db,
+        "secretariat",
+        "زيارة مستحقة تحتاج إشعارًا",
+        `الزيارة رقم ${visit.visitNo} للعقد ${contract?.serial ?? ""} — العميل: ${client?.name ?? "—"} — التاريخ الهجري: ${visit.scheduledDateHijri} — أخبروا إدارة المشاريع لتعيين فني`,
+        caller.id,
+      );
+      await audit(
+        db,
+        caller.id,
+        caller.username,
+        "notify_secretariat",
+        `إشعار السكرتارية بزيارة مستحقة للعقد ${contract?.serial ?? ""} — زيارة رقم ${visit.visitNo}`,
+      );
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  notifyProjectsManagement: defineAction({
+    description:
+      "The secretariat notifies projects management that a visit needs a technician assigned.",
+    request: z.object({ token: tokenField, visitId: z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["visits"]);
+      if (caller.role !== "secretariat" && caller.role !== "admin") {
+        throw new Error("إشعار إدارة المشاريع يكون من السكرتارية");
+      }
+      const visit = await getVisitOrThrow(db, args.visitId);
+      if (visit.status !== "notified_secretariat") {
+        throw new Error("يجب إشعار السكرتارية بالزيارة أولًا");
+      }
+      await db
+        .update(schema.visits)
+        .set({ status: "notified_pm", notifiedPmAt: new Date() })
+        .where(eq(schema.visits.id, args.visitId));
+      const { contract, client } = await getVisitContext(db, visit);
+      await notifyRoleUsers(
+        db,
+        "projects_manager",
+        "زيارة تحتاج إسناد فني",
+        `الزيارة رقم ${visit.visitNo} للعقد ${contract?.serial ?? ""} — العميل: ${client?.name ?? "—"} — التاريخ الهجري: ${visit.scheduledDateHijri} — عيّنوا فنيًا للزيارة`,
+        caller.id,
+      );
+      await audit(
+        db,
+        caller.id,
+        caller.username,
+        "notify_pm",
+        `إشعار إدارة المشاريع بزيارة تحتاج إسنادًا للعقد ${contract?.serial ?? ""} — زيارة رقم ${visit.visitNo}`,
+      );
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  assignVisitTechnician: defineAction({
+    description:
+      "Projects management assigns a technician to a notified visit; the technician is notified in-system.",
+    request: z.object({
+      token: tokenField,
+      visitId: z.number().int().positive(),
+      technicianId: z.number().int().positive(),
+    }),
+    response: z.object({ assignmentId: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "projects");
+      const visit = await getVisitOrThrow(db, args.visitId);
+      if (visit.status !== "notified_pm" && visit.status !== "rejected") {
+        throw new Error("إسناد الزيارة يكون بعد إشعار إدارة المشاريع بها");
+      }
+      const techRows = await db
+        .select()
+        .from(schema.users)
+        .where(eq(schema.users.id, args.technicianId));
+      const tech = techRows[0];
+      if (!tech || !tech.active || !permsOf(tech).includes("my_tasks")) {
+        throw new Error("الفني المحدد غير موجود أو غير مفعّل");
+      }
+      const { contract, project, client } = await getVisitContext(db, visit);
+      if (!project) throw new Error("العقد بلا مشروع مسند");
+      const inserted = await db
+        .insert(schema.assignments)
+        .values({ projectId: project.id, technicianId: args.technicianId })
+        .returning({ id: schema.assignments.id });
+      const assignment = inserted[0];
+      if (!assignment) throw new Error("تعذّر إسناد الزيارة");
+      await db
+        .update(schema.visits)
+        .set({
+          technicianId: args.technicianId,
+          assignmentId: assignment.id,
+          status: "assigned",
+        })
+        .where(eq(schema.visits.id, args.visitId));
+      await notifyUsers(
+        db,
+        [args.technicianId],
+        "مهمة زيارة جديدة",
+        `زيارة شهرية — العقد ${contract?.serial ?? ""} (${contract?.type ?? ""}) — العميل: ${client?.name ?? "—"} (${client?.phone ?? ""}) — العنوان: ${project.address || client?.address || ""} — التاريخ الهجري: ${visit.scheduledDateHijri}`,
+      );
+      await audit(
+        db,
+        caller.id,
+        caller.username,
+        "assign_visit",
+        `إسناد الزيارة رقم ${visit.visitNo} للعقد ${contract?.serial ?? ""} إلى الفني ${tech.fullName}`,
+      );
+      ctx.invalidateQueries();
+      return { assignmentId: assignment.id };
+    },
+  }),
+
+  acceptVisitTask: defineAction({
+    description:
+      "The assigned technician accepts a visit task with their own login; the linked assignment is marked accepted too.",
+    request: z.object({ token: tokenField, visitId: z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["visits", "my_tasks"]);
+      const visit = await getVisitOrThrow(db, args.visitId);
+      if (visit.status !== "assigned" || visit.technicianId !== caller.id) {
+        throw new Error("اعتماد مهمة الزيارة يكون من الفني المسندة إليه فقط");
+      }
+      await db
+        .update(schema.visits)
+        .set({ status: "accepted" })
+        .where(eq(schema.visits.id, args.visitId));
+      if (visit.assignmentId) {
+        await db
+          .update(schema.assignments)
+          .set({ acceptedAt: new Date(), acceptedName: caller.fullName })
+          .where(eq(schema.assignments.id, visit.assignmentId));
+      }
+      const { contract } = await getVisitContext(db, visit);
+      await notifyRoleUsers(
+        db,
+        "projects_manager",
+        "اعتمد الفني مهمة الزيارة",
+        `اعتمد ${caller.fullName} مهمة الزيارة رقم ${visit.visitNo} للعقد ${contract?.serial ?? ""}`,
+        caller.id,
+      );
+      await audit(
+        db,
+        caller.id,
+        caller.username,
+        "accept_visit",
+        `اعتماد مهمة الزيارة رقم ${visit.visitNo} للعقد ${contract?.serial ?? ""}`,
+      );
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  rejectVisitTask: defineAction({
+    description:
+      "The assigned technician rejects a visit task with a reason; projects management is notified so they can reassign it.",
+    request: z.object({
+      token: tokenField,
+      visitId: z.number().int().positive(),
+      reason: z.string().max(500).default(""),
+    }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["visits", "my_tasks"]);
+      const visit = await getVisitOrThrow(db, args.visitId);
+      if (visit.status !== "assigned" || visit.technicianId !== caller.id) {
+        throw new Error("اعتماد مهمة الزيارة يكون من الفني المسندة إليه فقط");
+      }
+      const reason = args.reason.trim().slice(0, 500);
+      await db
+        .update(schema.visits)
+        .set({
+          status: "rejected",
+          notes: reason ? `رفض الفني: ${reason}` : visit.notes,
+        })
+        .where(eq(schema.visits.id, args.visitId));
+      const { contract } = await getVisitContext(db, visit);
+      await notifyRoleUsers(
+        db,
+        "projects_manager",
+        "رفض الفني مهمة الزيارة",
+        `رفض ${caller.fullName} مهمة الزيارة رقم ${visit.visitNo} للعقد ${contract?.serial ?? ""}${reason ? ` — السبب: ${reason}` : ""} — أعيدوا إسنادها لفني آخر`,
+        caller.id,
+      );
+      await audit(
+        db,
+        caller.id,
+        caller.username,
+        "reject_visit",
+        `رفض مهمة الزيارة رقم ${visit.visitNo} للعقد ${contract?.serial ?? ""}${reason ? ` — ${reason}` : ""}`,
+      );
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  recordVisitNotes: defineAction({
+    description:
+      "Records the technician's notes after an accepted visit and notifies projects management so they can start a quotation.",
+    request: z.object({
+      token: tokenField,
+      visitId: z.number().int().positive(),
+      notes: z.string().trim().min(1).max(2000),
+    }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["visits", "my_tasks"]);
+      const visit = await getVisitOrThrow(db, args.visitId);
+      const isAssignedTech = visit.technicianId === caller.id;
+      const canManage =
+        caller.role === "admin" || permsOf(caller).includes("projects");
+      if (!isAssignedTech && !canManage) {
+        throw new Error("تسجيل ملاحظات الزيارة يكون من الفني المسندة إليه أو مدير المشاريع");
+      }
+      if (visit.status !== "accepted") {
+        throw new Error("تسجيل الملاحظات يكون بعد اعتماد الفني مهمة الزيارة");
+      }
+      await db
+        .update(schema.visits)
+        .set({ status: "done", notes: args.notes })
+        .where(eq(schema.visits.id, args.visitId));
+      const { contract, client } = await getVisitContext(db, visit);
+      await notifyRoleUsers(
+        db,
+        "projects_manager",
+        "ملاحظات زيارة — جاهزة لعرض سعر",
+        `الزيارة رقم ${visit.visitNo} للعقد ${contract?.serial ?? ""} — العميل: ${client?.name ?? "—"} — الملاحظات: ${args.notes}`,
+        caller.id,
+      );
+      await audit(
+        db,
+        caller.id,
+        caller.username,
+        "record_visit_notes",
+        `تسجيل ملاحظات الزيارة رقم ${visit.visitNo} للعقد ${contract?.serial ?? ""}`,
+      );
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  createQuotationFromVisit: defineAction({
+    description:
+      "Creates a draft quotation from a completed visit's notes, linked to the visit.",
+    request: z.object({ token: tokenField, visitId: z.number().int().positive() }),
+    response: z.object({ quotationId: z.number(), serial: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["quotations"]);
+      const visit = await getVisitOrThrow(db, args.visitId);
+      if (visit.status !== "done") {
+        throw new Error("إنشاء عرض السعر يكون بعد إتمام الزيارة وتسجيل ملاحظاتها");
+      }
+      if (visit.quotationId) {
+        throw new Error("أُنشئ عرض سعر لهذه الزيارة مسبقًا");
+      }
+      const { contract, project, client } = await getVisitContext(db, visit);
+      if (!project) throw new Error("العقد بلا مشروع مسند");
+      const serial = await nextSerial(db, "Q", "Q", async (s) => {
+        const used = await db
+          .select()
+          .from(schema.quotations)
+          .where(eq(schema.quotations.serial, s));
+        return !!used[0];
+      });
+      const inserted = await db
+        .insert(schema.quotations)
+        .values({
+          serial,
+          revision: "R1",
+          projectId: project.id,
+          status: "draft",
+          taxRate: 15,
+          subtotal: 0,
+          maintenanceIncluded: false,
+          maintenanceType: "",
+          maintenanceAmount: 0,
+          maintenanceMonths: 0,
+          taxAmount: 0,
+          total: 0,
+          clientNote: visit.notes,
+          createdBy: caller.id,
+        })
+        .returning({ id: schema.quotations.id });
+      const row = inserted[0];
+      if (!row) throw new Error("تعذّر إنشاء عرض السعر");
+      await db
+        .update(schema.visits)
+        .set({ quotationId: row.id })
+        .where(eq(schema.visits.id, args.visitId));
+      await audit(
+        db,
+        caller.id,
+        caller.username,
+        "create_quotation_from_visit",
+        `عرض سعر ${serial} من الزيارة رقم ${visit.visitNo} للعقد ${contract?.serial ?? ""} — العميل: ${client?.name ?? "—"}`,
+      );
+      ctx.invalidateQueries();
+      return { quotationId: row.id, serial };
+    },
+  }),
+
+  deleteVisit: defineAction({
+    description:
+      "Deletes a monthly visit that no work has started on; visits already in progress cannot be deleted.",
+    request: z.object({ token: tokenField, visitId: z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["visits"]);
+      const visit = await getVisitOrThrow(db, args.visitId);
+      if (visit.status !== "scheduled") {
+        await audit(
+          db,
+          caller.id,
+          caller.username,
+          "delete_visit_denied",
+          `محاولة حذف زيارة بدأ العمل عليها — زيارة رقم ${visit.visitNo} (حالة ${visit.status})`,
+        );
+        throw new Error("لا يمكن حذف زيارة بدأ العمل عليها");
+      }
+      await db.delete(schema.visits).where(eq(schema.visits.id, args.visitId));
+      await audit(
+        db,
+        caller.id,
+        caller.username,
+        "delete_visit",
+        `حذف الزيارة رقم ${visit.visitNo} للعقد ${visit.contractId}`,
+      );
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -4320,6 +5524,9 @@ export const Actions = {
         disbursements: await db.select().from(schema.disbursements),
         materialReturns: await db.select().from(schema.materialReturns),
         contracts: await db.select().from(schema.contracts),
+        visits: await db.select().from(schema.visits),
+        reps: await db.select().from(schema.reps),
+        contractTemplates: await db.select().from(schema.contractTemplates),
         payments: await db.select().from(schema.payments),
         financeEntries: await db.select().from(schema.financeEntries),
         employees: await db.select().from(schema.employees),
@@ -4392,7 +5599,10 @@ export const Actions = {
       await db.delete(schema.invoices);
       await db.delete(schema.accounts);
       await db.delete(schema.payments);
+      await db.delete(schema.visits);
       await db.delete(schema.contracts);
+      await db.delete(schema.reps);
+      await db.delete(schema.contractTemplates);
       await db.delete(schema.materialReturns);
       await db.delete(schema.disbursements);
       await db.delete(schema.quotationItems);
@@ -4424,7 +5634,10 @@ export const Actions = {
       await insertAll(schema.quotationItems as never, "quotationItems");
       await insertAll(schema.disbursements as never, "disbursements");
       await insertAll(schema.materialReturns as never, "materialReturns");
+      await insertAll(schema.reps as never, "reps");
+      await insertAll(schema.contractTemplates as never, "contractTemplates");
       await insertAll(schema.contracts as never, "contracts");
+      await insertAll(schema.visits as never, "visits");
       await insertAll(schema.payments as never, "payments");
       await insertAll(schema.financeEntries as never, "financeEntries");
       await insertAll(schema.employees as never, "employees");
@@ -4481,7 +5694,10 @@ export const Actions = {
       await db.delete(schema.invoices);
       await db.delete(schema.accounts);
       await db.delete(schema.payments);
+      await db.delete(schema.visits);
       await db.delete(schema.contracts);
+      await db.delete(schema.reps);
+      await db.delete(schema.contractTemplates);
       await db.delete(schema.materialReturns);
       await db.delete(schema.disbursements);
       await db.delete(schema.quotationItems);

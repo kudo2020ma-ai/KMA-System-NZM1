@@ -10,6 +10,7 @@
 //   أي أكشن (لا يوجد له export في مخطط المساحة أصلًا).
 import {
   boolean,
+  date,
   doublePrecision,
   integer,
   pgTable,
@@ -44,6 +45,30 @@ export const clients = pgTable("mrg_clients", {
   taxNumber: text("tax_number").notNull().default(""),
   address: text("address").notNull().default(""),
   openingBalance: doublePrecision("opening_balance").notNull().default(0),
+  createdAt: ts("created_at"),
+});
+
+// المناديب: حرف المندوب (حرف عربي واحد فريد) يحدد رقم العقد.
+export const reps = pgTable("mrg_reps", {
+  id: serial("id").primaryKey(),
+  letter: text("letter").notNull().unique(),
+  name: text("name").notNull(),
+  mobile: text("mobile").notNull().default(""),
+  nationalId: text("national_id").notNull().default(""),
+  city: text("city").notNull().default(""),
+  district: text("district").notNull().default(""),
+  street: text("street").notNull().default(""),
+  createdAt: ts("created_at"),
+});
+
+// قوالب عقود Word (.docx) يرفعها صاحب النظام؛ الملف نفسه كـ data URL.
+export const contractTemplates = pgTable("mrg_contract_templates", {
+  id: serial("id").primaryKey(),
+  name: text("name").notNull(),
+  contractType: text("contract_type").notNull().default(""),
+  fileName: text("file_name").notNull().default(""),
+  fileData: text("file_data").notNull().default(""),
+  isDefault: boolean("is_default").notNull().default(false),
   createdAt: ts("created_at"),
 });
 
@@ -157,10 +182,33 @@ export const contracts = pgTable("mrg_contracts", {
   serial: text("serial").notNull().unique(),
   quotationId: integer("quotation_id"),
   projectId: integer("project_id"),
+  repId: integer("rep_id"),
   type: text("type").notNull().default("عقد صيانة"),
   title: text("title").notNull().default(""),
   status: text("status").notNull().default("prepared"),
   autoCreated: boolean("auto_created").notNull().default(false),
+  // تواريخ العقد بالهجري "DD/MM/YYYY" بأرقام غربية — تحدد الزيارات الشهرية.
+  startDateHijri: text("start_date_hijri").notNull().default(""),
+  endDateHijri: text("end_date_hijri").notNull().default(""),
+  createdAt: ts("created_at"),
+});
+
+// الزيارات الشهرية: زيارة مجدولة لكل عقد؛ حالتها تمر عبر
+// scheduled → notified_secretariat → notified_pm → assigned →
+// accepted → done، مع rejected عند رفض الفني الإسناد.
+export const visits = pgTable("mrg_visits", {
+  id: serial("id").primaryKey(),
+  contractId: integer("contract_id").notNull(),
+  visitNo: integer("visit_no").notNull(),
+  scheduledDateHijri: text("scheduled_date_hijri").notNull(),
+  scheduledDateGregorian: date("scheduled_date_gregorian").notNull(),
+  status: text("status").notNull().default("scheduled"),
+  technicianId: integer("technician_id"),
+  assignmentId: integer("assignment_id"),
+  notes: text("notes").notNull().default(""),
+  quotationId: integer("quotation_id"),
+  notifiedSecretariatAt: timestamp("notified_secretariat_at"),
+  notifiedPmAt: timestamp("notified_pm_at"),
   createdAt: ts("created_at"),
 });
 
