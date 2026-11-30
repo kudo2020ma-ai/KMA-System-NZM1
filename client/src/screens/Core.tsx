@@ -51,6 +51,8 @@ type ProjectsData = ApiResponse<typeof api, "listProjects">;
 export type ProjectRow = ProjectsData["projects"][number];
 type ClientsData = ApiResponse<typeof api, "listClients">;
 type ClientRow = ClientsData["clients"][number];
+type RepsData = ApiResponse<typeof api, "listReps">;
+type RepRow = RepsData["reps"][number];
 
 // ================================================================ dashboard
 const STAGES = [
@@ -412,6 +414,211 @@ export function Clients() {
         />
       )}
     </div>
+  );
+}
+
+// ================================================================ reps
+export function Reps() {
+  const { token } = useSession();
+  const qc = useQueryClient();
+  const repsQ = useQuery({
+    queryKey: ["reps"],
+    queryFn: () => api.listReps({ token }),
+  });
+  const [repModal, setRepModal] = useState<RepRow | "new" | null>(null);
+  const [confirmDel, setConfirmDel] = useState<RepRow | null>(null);
+  const [delError, setDelError] = useState("");
+  const delRep = useMutation({
+    mutationFn: async (id: number) => await api.deleteRep({ token, id }),
+    onSuccess: () => {
+      void qc.invalidateQueries();
+      setConfirmDel(null);
+      setDelError("");
+    },
+    onError: (e) => {
+      setDelError(errMsg(e));
+      setConfirmDel(null);
+    },
+  });
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center justify-between">
+        <h2 className="text-lg font-bold">المناديب</h2>
+        <Btn variant="gold" onClick={() => setRepModal("new")}>
+          <Plus size={16} /> مندوب جديد
+        </Btn>
+      </div>
+      {repsQ.isLoading && <LoadingBox />}
+      {repsQ.isError && <ErrorBox message={errMsg(repsQ.error)} />}
+      {delError && <ErrorBox message={delError} />}
+      {repsQ.data && repsQ.data.reps.length === 0 && (
+        <EmptyState text="لا يوجد مناديب بعد — سجّل أول مندوب" />
+      )}
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+        {repsQ.data?.reps.map((r) => {
+          const address = [r.city, r.district, r.street]
+            .filter(Boolean)
+            .join(" — ");
+          return (
+            <div
+              key={r.id}
+              className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className="font-bold">{r.name}</span>
+                    <span className="rounded-full bg-[var(--gold-soft)] px-2 py-0.5 text-xs font-bold text-[#7a5c00]">
+                      حرف المندوب: {r.letter}
+                    </span>
+                  </div>
+                  <div className="mt-1 space-y-0.5 text-sm text-[var(--dim)]">
+                    {r.mobile && (
+                      <div className="flex items-center gap-1">
+                        <Phone size={13} /> <span dir="ltr">{r.mobile}</span>
+                      </div>
+                    )}
+                    {r.nationalId && <div>رقم الهوية: {r.nationalId}</div>}
+                    {address && (
+                      <div className="flex items-center gap-1">
+                        <MapPin size={13} /> {address}
+                      </div>
+                    )}
+                    <div>عدد العقود: {r.contractCount}</div>
+                    <div>
+                      العقد التالي:{" "}
+                      <span className="font-mono font-bold text-[var(--text)]">
+                        {r.nextSerial}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+                <div className="flex gap-1">
+                  <Btn variant="soft" onClick={() => setRepModal(r)} ariaLabel="تعديل المندوب">
+                    تعديل
+                  </Btn>
+                  <Btn
+                    variant="soft"
+                    onClick={() => setConfirmDel(r)}
+                    ariaLabel="حذف المندوب"
+                  >
+                    <Trash2 size={15} />
+                  </Btn>
+                </div>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+      {repModal && (
+        <RepForm
+          row={repModal === "new" ? null : repModal}
+          onClose={() => setRepModal(null)}
+        />
+      )}
+      {confirmDel && (
+        <Confirm
+          text={`حذف المندوب «${confirmDel.name}» نهائيًا من قاعدة البيانات المشتركة؟ لا يمكن حذف مندوب لديه عقود مسجلة.`}
+          confirmLabel="حذف نهائي"
+          onCancel={() => setConfirmDel(null)}
+          onConfirm={() => delRep.mutate(confirmDel.id)}
+          busy={delRep.isPending}
+        />
+      )}
+    </div>
+  );
+}
+
+function RepForm({ row, onClose }: { row: RepRow | null; onClose: () => void }) {
+  const { token } = useSession();
+  const qc = useQueryClient();
+  const [name, setName] = useState(row?.name ?? "");
+  const [letter, setLetter] = useState(row?.letter ?? "");
+  const [mobile, setMobile] = useState(row?.mobile ?? "");
+  const [nationalId, setNationalId] = useState(row?.nationalId ?? "");
+  const [city, setCity] = useState(row?.city ?? "");
+  const [district, setDistrict] = useState(row?.district ?? "");
+  const [street, setStreet] = useState(row?.street ?? "");
+  const [error, setError] = useState("");
+  const save = useMutation({
+    mutationFn: async () => {
+      const payload = {
+        token,
+        letter: letter.trim(),
+        name: name.trim(),
+        mobile,
+        nationalId,
+        city,
+        district,
+        street,
+      };
+      return row
+        ? await api.updateRep({ ...payload, id: row.id })
+        : await api.createRep(payload);
+    },
+    onSuccess: () => {
+      void qc.invalidateQueries();
+      onClose();
+    },
+    onError: (e) => setError(errMsg(e)),
+  });
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    if (!name.trim()) {
+      setError("اكتب اسم المندوب");
+      return;
+    }
+    if (!/^[\u0621-\u064A]$/.test(letter.trim())) {
+      setError("حرف المندوب حرف عربي واحد");
+      return;
+    }
+    save.mutate();
+  };
+  return (
+    <Modal title={row ? "تعديل مندوب" : "تسجيل مندوب جديد"} onClose={onClose}>
+      <form onSubmit={submit} className="space-y-3">
+        <Field label="اسم المندوب *">
+          <input {...FIELDS.createRep.name} className={inputCls} value={name} onChange={(e) => setName(e.target.value)} />
+        </Field>
+        <div className="grid grid-cols-2 gap-3">
+          <Field label="حرف المندوب *">
+            <input
+              {...FIELDS.createRep.letter}
+              className={inputCls}
+              value={letter}
+              maxLength={1}
+              onChange={(e) => setLetter(e.target.value)}
+              placeholder="مثال: س"
+            />
+          </Field>
+          <Field label="رقم الجوال">
+            <input {...FIELDS.createRep.mobile} className={inputCls} value={mobile} onChange={(e) => setMobile(e.target.value)} dir="ltr" />
+          </Field>
+        </div>
+        <Field label="رقم الهوية">
+          <input {...FIELDS.createRep.nationalId} className={inputCls} value={nationalId} onChange={(e) => setNationalId(e.target.value)} dir="ltr" />
+        </Field>
+        <div className="rounded-xl border border-[var(--border)] p-3">
+          <span className="mb-2 block text-sm font-medium text-[var(--dim)]">العنوان</span>
+          <div className="grid grid-cols-3 gap-3">
+            <Field label="المدينة">
+              <input {...FIELDS.createRep.city} className={inputCls} value={city} onChange={(e) => setCity(e.target.value)} />
+            </Field>
+            <Field label="الحي">
+              <input {...FIELDS.createRep.district} className={inputCls} value={district} onChange={(e) => setDistrict(e.target.value)} />
+            </Field>
+            <Field label="الشارع">
+              <input {...FIELDS.createRep.street} className={inputCls} value={street} onChange={(e) => setStreet(e.target.value)} />
+            </Field>
+          </div>
+        </div>
+        {error && <ErrorBox message={error} />}
+        <div className="flex justify-end gap-2 pt-1">
+          <Btn variant="ghost" onClick={onClose}>إلغاء</Btn>
+          <Btn variant="gold" type="submit" disabled={save.isPending}>حفظ</Btn>
+        </div>
+      </form>
+    </Modal>
   );
 }
 
