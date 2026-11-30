@@ -4,6 +4,7 @@ import { setFailureNoticeText } from "@hatch/space-sdk/client";
 import {
 Bell,
 Briefcase,
+CalendarCheck,
 ClipboardList,
 ContactRound,
 Eye,
@@ -12,6 +13,7 @@ FileCheck2,
 FileSignature,
 FileText,
 FolderKanban,
+Handshake,
 Landmark,
 LayoutDashboard,
 LogOut,
@@ -40,9 +42,10 @@ type ScreenKey,
 type Session,
 } from "./lib";
 import { ErrorBox, PrintHost, SessionCtx, inputCls } from "./ui";
-import { Clients, Dashboard, MyTasks, Projects } from "./screens/Core";
+import { Clients, Dashboard, MyTasks, Projects, Reps } from "./screens/Core";
 import { Approval, Quotations } from "./screens/Quotes";
 import { Contracts, Disbursement, Returns } from "./screens/Ops";
+import { Visits } from "./screens/Visits";
 import { Accounts, FinanceApproval, Reports } from "./screens/Finance";
 import { Audit, HR, Items, Notifications, Settings, Users } from "./screens/Admin";
 
@@ -60,12 +63,14 @@ const NAV: { key: ScreenKey; icon: React.ReactNode }[] = [
   { key: "dashboard", icon: <LayoutDashboard size={19} /> },
   { key: "projects", icon: <FolderKanban size={19} /> },
   { key: "clients", icon: <ContactRound size={19} /> },
+  { key: "reps", icon: <Handshake size={19} /> },
   { key: "my_tasks", icon: <ClipboardList size={19} /> },
   { key: "quotations", icon: <FileText size={19} /> },
   { key: "approval", icon: <FileCheck2 size={19} /> },
   { key: "disbursement", icon: <PackageCheck size={19} /> },
   { key: "returns", icon: <RotateCcw size={19} /> },
   { key: "contracts", icon: <FileSignature size={19} /> },
+  { key: "visits", icon: <CalendarCheck size={19} /> },
   { key: "finance_approval", icon: <Wallet size={19} /> },
   { key: "accounts", icon: <Landmark size={19} /> },
   { key: "reports", icon: <ScrollText size={19} /> },
@@ -461,12 +466,14 @@ function Shell({
           {screen === "dashboard" && <Dashboard go={go} />}
           {screen === "projects" && <Projects />}
           {screen === "clients" && <Clients />}
+          {screen === "reps" && <Reps />}
           {screen === "my_tasks" && <MyTasks />}
           {screen === "quotations" && <Quotations />}
           {screen === "approval" && <Approval />}
           {screen === "disbursement" && <Disbursement />}
           {screen === "returns" && <Returns />}
           {screen === "contracts" && <Contracts />}
+          {screen === "visits" && <Visits go={go} />}
           {screen === "finance_approval" && <FinanceApproval />}
           {screen === "accounts" && <Accounts />}
           {screen === "reports" && <Reports />}

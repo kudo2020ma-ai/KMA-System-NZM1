@@ -9,12 +9,14 @@ export type ScreenKey =
   | "dashboard"
   | "projects"
   | "clients"
+  | "reps"
   | "my_tasks"
   | "quotations"
   | "approval"
   | "disbursement"
   | "returns"
   | "contracts"
+  | "visits"
   | "finance_approval"
   | "accounts"
   | "reports"
@@ -29,12 +31,14 @@ export const PERMISSION_LABELS: Record<string, string> = {
   dashboard: "لوحة المتابعة",
   projects: "إدارة المشاريع",
   clients: "العملاء",
+  reps: "المناديب",
   my_tasks: "مهامي",
   quotations: "عروض الأسعار",
   approval: "التعميد",
   disbursement: "صرف المواد",
   returns: "مرتجع المواد",
   contracts: "العقود",
+  visits: "الزيارات الشهرية",
   finance_approval: "الاعتماد المالي والمديونيات",
   accounts: "إدارة الحسابات",
   reports: "التقارير",
@@ -61,13 +65,13 @@ export const ROLE_LABELS: Record<string, string> = {
 
 export const ROLE_DEFAULT_PERMISSIONS: Record<string, string[]> = {
   admin: [...ALL_PERMISSION_KEYS],
-  gm: ["dashboard", "projects", "clients", "quotations", "approval", "finance_approval", "accounts", "reports", "notifications", "items"],
-  projects_manager: ["dashboard", "projects", "clients", "my_tasks", "quotations", "notifications", "items"],
-  accounts: ["dashboard", "clients", "disbursement", "returns", "finance_approval", "accounts", "reports", "notifications", "items", "users"],
+  gm: ["dashboard", "projects", "clients", "reps", "quotations", "approval", "finance_approval", "accounts", "reports", "notifications", "items", "visits"],
+  projects_manager: ["dashboard", "projects", "clients", "reps", "my_tasks", "quotations", "notifications", "items", "visits"],
+  accounts: ["dashboard", "clients", "reps", "disbursement", "returns", "finance_approval", "accounts", "reports", "notifications", "items", "users"],
   storekeeper: ["disbursement", "returns", "notifications", "items"],
-  technician: ["my_tasks", "notifications"],
+  technician: ["my_tasks", "notifications", "visits"],
   hr: ["hr", "notifications"],
-  secretariat: ["contracts", "notifications"],
+  secretariat: ["contracts", "notifications", "visits"],
 };
 
 export const PROJECT_STATUS: Record<string, { label: string; tone: string }> = {
@@ -103,6 +107,13 @@ export const AUDIT_ACTION_LABELS: Record<string, string> = {
   create_client: "إنشاء عميل",
   update_client: "تعديل عميل",
   delete_client: "حذف عميل",
+  create_rep: "إنشاء مندوب",
+  update_rep: "تعديل مندوب",
+  delete_rep: "حذف مندوب",
+  delete_rep_denied: "محاولة حذف مندوب مرفوضة",
+  upload_template: "رفع قالب عقد",
+  delete_template: "حذف قالب عقد",
+  set_default_template: "تعيين قالب عقد افتراضي",
   create_project: "إنشاء مشروع",
   update_project: "تعديل مشروع",
   delete_project: "حذف مشروع",
@@ -132,6 +143,16 @@ export const AUDIT_ACTION_LABELS: Record<string, string> = {
   material_return: "مرتجع مواد",
   create_contract: "إنشاء عقد",
   update_contract: "تحديث عقد",
+  notify_secretariat: "إشعار السكرتارية بزيارة",
+  notify_pm: "إشعار إدارة المشاريع بزيارة",
+  assign_visit: "إسناد زيارة لفني",
+  accept_visit: "اعتماد مهمة زيارة",
+  reject_visit: "رفض مهمة زيارة",
+  record_visit_notes: "تسجيل ملاحظات زيارة",
+  create_quotation_from_visit: "إنشاء عرض سعر من زيارة",
+  delete_visit: "حذف زيارة",
+  delete_visit_denied: "محاولة حذف زيارة مرفوضة",
+  update_contract_dates: "تعديل تواريخ عقد",
   financial_approval: "اعتماد مالي",
   record_payment: "تسجيل دفعة",
   delete_payment: "حذف دفعة",
