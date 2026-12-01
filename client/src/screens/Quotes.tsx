@@ -204,7 +204,7 @@ export function Quotations() {
   });
 
   const acceptedProjects = (projectsQ.data?.projects ?? []).filter(
-    (p) => p.status === "inspection_accepted",
+    (p) => p.status === "inspection_accepted" || p.noAssignment === true,
   );
   const settings = settingsQ.data;
 

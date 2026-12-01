@@ -351,7 +351,7 @@ export function Users() {
                   <Badge tone="bg-[var(--navy)] text-white">{ROLE_LABELS[u.role] ?? u.role}</Badge>
                   {!u.active && <Badge tone="bg-red-200 text-red-900">موقوف</Badge>}
                   {isSystemAdmin && (
-                    <Badge tone="bg-[var(--gold-soft)] text-[#7a5c00]">محمي — كل الصلاحيات 18/18</Badge>
+                    <Badge tone="bg-[var(--gold-soft)] text-[#7a5c00]">محمي — كل الصلاحيات {ALL_PERMISSION_KEYS.length}/{ALL_PERMISSION_KEYS.length}</Badge>
                   )}
                 </div>
                 <div className="mt-0.5 text-sm text-[var(--dim)]">
@@ -556,7 +556,7 @@ function UserForm({
         </div>
         <div>
           <div className="mb-2 text-sm font-medium text-[var(--dim)]">
-            صلاحيات الشاشات ({permissions.length} من 18) — تُفرض في الخادم أيضًا
+            صلاحيات الشاشات ({permissions.length} من {ALL_PERMISSION_KEYS.length}) — تُفرض في الخادم أيضًا
           </div>
           <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
             {ALL_PERMISSION_KEYS.map((key) => {

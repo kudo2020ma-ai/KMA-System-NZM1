@@ -9,6 +9,7 @@ FileText,
 MapPin,
 Phone,
 Plus,
+Search,
 Send,
 Trash2,
 Upload,
@@ -21,10 +22,13 @@ XCircle,
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../../server/src/actions";
 import { api, type ApiResponse } from "../api";
+import { CONTRACT_TYPES } from "../contractDoc";
 import {
 PROJECT_STATUS,
+QUOTATION_STATUS,
 errMsg,
 fmt,
+fmtDate,
 fmtDateTime,
 useDenied,
 waLink,
@@ -112,6 +116,8 @@ export function Dashboard({ go }: { go: (s: ScreenKey) => void }) {
         </div>
       </div>
 
+      <DecisionReports />
+
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <StatCard
           icon={<Users size={20} />}
@@ -195,6 +201,403 @@ function StatCard({
       </div>
       <div className="text-2xl font-bold">{value}</div>
     </button>
+  );
+}
+
+// ================================================================ decision reports
+// تقارير دعم اتخاذ القرار (الملاحظة 7) — قابلة للتصفية حسب التاريخ والعميل
+// ونوع العقد والمندوب.
+type DecisionReportsData = ApiResponse<typeof api, "getDecisionReports">;
+
+const CONTRACT_STATUS_LABELS: Record<string, string> = {
+  "ساري": "ساري",
+  "قارب على الانتهاء": "قارب على الانتهاء",
+  "لم يبدأ": "لم يبدأ",
+  "منتهي": "منتهي",
+  "ملغي": "ملغي",
+  prepared: "لم يبدأ",
+  signed: "ساري",
+  cancelled: "ملغي",
+};
+
+// أنواع العقود الخمسة للفلترة (الأربعة المعتمدة + «عقود أخرى» من الملاحظة 2).
+const DECISION_CONTRACT_TYPES = [...CONTRACT_TYPES, "عقود أخرى"] as const;
+
+const CLIENT_TYPES = ["شركة", "مؤسسة", "جهة حكومية", "فرد (شخص)"] as const;
+type ClientType = (typeof CLIENT_TYPES)[number];
+
+type ReportFilters = {
+  from: string;
+  to: string;
+  clientId: number;
+  contractType: string;
+  repId: number;
+};
+
+const EMPTY_FILTERS: ReportFilters = {
+  from: "",
+  to: "",
+  clientId: 0,
+  contractType: "",
+  repId: 0,
+};
+
+function DecisionReports() {
+  const { token } = useSession();
+  const [draft, setDraft] = useState<ReportFilters>(EMPTY_FILTERS);
+  const [applied, setApplied] = useState<ReportFilters>(EMPTY_FILTERS);
+  const clientsQ = useQuery({
+    queryKey: ["clients"],
+    queryFn: () => api.listClients({ token }),
+  });
+  const repsQ = useQuery({
+    queryKey: ["reps"],
+    queryFn: () => api.listReps({ token }),
+  });
+  const q = useQuery({
+    queryKey: ["decision-reports", applied],
+    queryFn: () =>
+      api.getDecisionReports({
+        token,
+        from: applied.from || undefined,
+        to: applied.to || undefined,
+        clientId: applied.clientId || undefined,
+        contractType: applied.contractType || undefined,
+        repId: applied.repId || undefined,
+      }),
+  });
+  const d: DecisionReportsData | undefined = q.data;
+  const hasActiveFilter =
+    applied.from !== "" ||
+    applied.to !== "" ||
+    applied.clientId !== 0 ||
+    applied.contractType !== "" ||
+    applied.repId !== 0;
+
+  return (
+    <section className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 shadow-sm">
+      <h3 className="mb-3 text-base font-bold">تقارير دعم اتخاذ القرار</h3>
+      <div className="mb-4 grid grid-cols-2 gap-3 lg:grid-cols-6">
+        <Field label="من تاريخ">
+          <input
+            type="date"
+            className={inputCls}
+            value={draft.from}
+            onChange={(e) => setDraft({ ...draft, from: e.target.value })}
+          />
+        </Field>
+        <Field label="إلى تاريخ">
+          <input
+            type="date"
+            className={inputCls}
+            value={draft.to}
+            onChange={(e) => setDraft({ ...draft, to: e.target.value })}
+          />
+        </Field>
+        <Field label="العميل">
+          <select
+            className={inputCls}
+            value={draft.clientId}
+            onChange={(e) => setDraft({ ...draft, clientId: Number(e.target.value) })}
+            aria-label="العميل"
+          >
+            <option value={0}>كل العملاء</option>
+            {(clientsQ.data?.clients ?? []).map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.name}
+              </option>
+            ))}
+          </select>
+        </Field>
+        <Field label="نوع العقد">
+          <select
+            className={inputCls}
+            value={draft.contractType}
+            onChange={(e) => setDraft({ ...draft, contractType: e.target.value })}
+            aria-label="نوع العقد"
+          >
+            <option value="">كل الأنواع</option>
+            {DECISION_CONTRACT_TYPES.map((t) => (
+              <option key={t} value={t}>
+                {t}
+              </option>
+            ))}
+          </select>
+        </Field>
+        <Field label="المندوب">
+          <select
+            className={inputCls}
+            value={draft.repId}
+            onChange={(e) => setDraft({ ...draft, repId: Number(e.target.value) })}
+            aria-label="المندوب"
+          >
+            <option value={0}>كل المناديب</option>
+            {(repsQ.data?.reps ?? []).map((r) => (
+              <option key={r.id} value={r.id}>
+                {r.name}
+              </option>
+            ))}
+          </select>
+        </Field>
+        <div className="flex items-end gap-2">
+          <Btn variant="gold" onClick={() => setApplied(draft)}>
+            <Search size={15} /> تصفية
+          </Btn>
+          <Btn
+            variant="ghost"
+            disabled={!hasActiveFilter && draft.from === "" && draft.to === "" && draft.clientId === 0 && draft.contractType === "" && draft.repId === 0}
+            onClick={() => {
+              setDraft(EMPTY_FILTERS);
+              setApplied(EMPTY_FILTERS);
+            }}
+          >
+            إعادة تعيين
+          </Btn>
+        </div>
+      </div>
+
+      {q.isLoading && <LoadingBox />}
+      {q.isError && <ErrorBox message={errMsg(q.error)} />}
+      {d && (
+        <div className="space-y-4">
+          {/* (أ) المشاريع حسب الحالة */}
+          <ReportBlock title="المشاريع حسب الحالة">
+            {d.projectsByStatus.length === 0 ? (
+              <EmptyState text="لا توجد مشاريع مطابقة" />
+            ) : (
+              <div className="flex flex-wrap gap-2">
+                {d.projectsByStatus.map((r) => (
+                  <span
+                    key={r.status}
+                    className="inline-flex items-center gap-2 rounded-full bg-[var(--surface-alt)] px-3 py-1 text-sm"
+                  >
+                    {(PROJECT_STATUS[r.status]?.label ?? r.status)}
+                    <b>{r.count}</b>
+                  </span>
+                ))}
+              </div>
+            )}
+          </ReportBlock>
+
+          {/* (ب) عروض الأسعار حسب الحالة */}
+          <ReportBlock title="عروض الأسعار حسب الحالة">
+            {d.quotationsByStatus.length === 0 ? (
+              <EmptyState text="لا توجد عروض أسعار مطابقة" />
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[420px] text-sm">
+                  <thead>
+                    <tr className="border-b border-[var(--border)] text-right text-[var(--dim)]">
+                      <th className="py-1">الحالة</th>
+                      <th>العدد</th>
+                      <th>الإجمالي</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {d.quotationsByStatus.map((r) => (
+                      <tr key={r.status} className="border-b border-[var(--border)]">
+                        <td className="py-1.5">
+                          {(QUOTATION_STATUS[r.status]?.label ?? r.status)}
+                        </td>
+                        <td>{r.count}</td>
+                        <td>{fmt(r.total)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </ReportBlock>
+
+          {/* (ج) العقود حسب الحالة */}
+          <ReportBlock title="العقود حسب الحالة">
+            {d.contractsByStatus.length === 0 ? (
+              <EmptyState text="لا توجد عقود مطابقة" />
+            ) : (
+              <div className="flex flex-wrap gap-2">
+                {d.contractsByStatus.map((r) => (
+                  <span
+                    key={r.status}
+                    className="inline-flex items-center gap-2 rounded-full bg-[var(--surface-alt)] px-3 py-1 text-sm"
+                  >
+                    {(CONTRACT_STATUS_LABELS[r.status] ?? r.status)}
+                    <b>{r.count}</b>
+                  </span>
+                ))}
+              </div>
+            )}
+          </ReportBlock>
+
+          {/* (د) عقود قاربت على الانتهاء */}
+          <ReportBlock title="عقود قاربت على الانتهاء">
+            {d.contractsExpiringSoon.length === 0 ? (
+              <EmptyState text="لا توجد عقود قاربت على الانتهاء" />
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[480px] text-sm">
+                  <thead>
+                    <tr className="border-b border-[var(--border)] text-right text-[var(--dim)]">
+                      <th className="py-1">العقد</th>
+                      <th>العميل</th>
+                      <th>تاريخ الانتهاء (هجري)</th>
+                      <th>الحالة</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {d.contractsExpiringSoon.map((c) => (
+                      <tr key={c.id} className="border-b border-[var(--border)]">
+                        <td className="py-1.5 font-mono font-bold">{c.serial}</td>
+                        <td>{c.clientName}</td>
+                        <td>{c.endDateHijri}</td>
+                        <td>{CONTRACT_STATUS_LABELS[c.status] ?? c.status}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </ReportBlock>
+
+          {/* (هـ) الإيرادات */}
+          <ReportBlock title="الإيرادات">
+            <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+              <MiniStat label="إجمالي الفواتير" value={fmt(d.revenue.invoicedTotal)} />
+              <MiniStat label="المسدد" value={fmt(d.revenue.paidTotal)} />
+              <MiniStat label="المتبقي" value={fmt(d.revenue.remainingTotal)} />
+              <MiniStat label="إجمالي عروض الأسعار" value={fmt(d.revenue.quotationsTotal)} />
+            </div>
+          </ReportBlock>
+
+          {/* (و) أكبر العملاء */}
+          <ReportBlock title="أكبر العملاء">
+            {d.topClients.length === 0 ? (
+              <EmptyState text="لا توجد بيانات عملاء مطابقة" />
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[480px] text-sm">
+                  <thead>
+                    <tr className="border-b border-[var(--border)] text-right text-[var(--dim)]">
+                      <th className="py-1">العميل</th>
+                      <th>الإجمالي</th>
+                      <th>المسدد</th>
+                      <th>المتبقي</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {d.topClients.map((c) => (
+                      <tr key={c.clientId} className="border-b border-[var(--border)]">
+                        <td className="py-1.5 font-bold">{c.clientName}</td>
+                        <td>{fmt(c.total)}</td>
+                        <td>{fmt(c.paid)}</td>
+                        <td className="font-bold">{fmt(c.remaining)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </ReportBlock>
+
+          {/* (ز) ملخص الزيارات */}
+          <ReportBlock title="ملخص الزيارات">
+            <div className="flex flex-wrap gap-2">
+              <span className="inline-flex items-center gap-2 rounded-full bg-[var(--surface-alt)] px-3 py-1 text-sm">
+                مجدولة <b>{d.visitsSummary.scheduled}</b>
+              </span>
+              <span className="inline-flex items-center gap-2 rounded-full bg-[var(--surface-alt)] px-3 py-1 text-sm">
+                منجزة <b>{d.visitsSummary.done}</b>
+              </span>
+              <span className="inline-flex items-center gap-2 rounded-full bg-[var(--surface-alt)] px-3 py-1 text-sm">
+                متأخرة <b>{d.visitsSummary.overdue}</b>
+              </span>
+              <span className="inline-flex items-center gap-2 rounded-full bg-[var(--surface-alt)] px-3 py-1 text-sm">
+                الإجمالي <b>{d.visitsSummary.total}</b>
+              </span>
+            </div>
+          </ReportBlock>
+
+          {/* (ح) الاتجاه الشهري */}
+          <ReportBlock title="الاتجاه الشهري">
+            {d.monthlyTrend.length === 0 ? (
+              <EmptyState text="لا توجد بيانات شهرية مطابقة" />
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[520px] text-sm">
+                  <thead>
+                    <tr className="border-b border-[var(--border)] text-right text-[var(--dim)]">
+                      <th className="py-1">الشهر</th>
+                      <th>المشاريع</th>
+                      <th>عروض الأسعار</th>
+                      <th>الفواتير</th>
+                      <th>الإيراد</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {d.monthlyTrend.map((m) => (
+                      <tr key={m.month} className="border-b border-[var(--border)]">
+                        <td className="py-1.5 font-mono font-bold" dir="ltr">{m.month}</td>
+                        <td>{m.projects}</td>
+                        <td>{m.quotations}</td>
+                        <td>{m.invoices}</td>
+                        <td>{fmt(m.revenue)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </ReportBlock>
+
+          {/* (ط) عبء الفنيين */}
+          <ReportBlock title="عبء الفنيين">
+            {d.technicianWorkload.length === 0 ? (
+              <EmptyState text="لا توجد بيانات فنيين مطابقة" />
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[480px] text-sm">
+                  <thead>
+                    <tr className="border-b border-[var(--border)] text-right text-[var(--dim)]">
+                      <th className="py-1">الفني</th>
+                      <th>مسندة</th>
+                      <th>معتمدة</th>
+                      <th>زيارات منجزة</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {d.technicianWorkload.map((t) => (
+                      <tr key={t.technicianId} className="border-b border-[var(--border)]">
+                        <td className="py-1.5 font-bold">{t.name}</td>
+                        <td>{t.assigned}</td>
+                        <td>{t.accepted}</td>
+                        <td>{t.visitsDone}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </ReportBlock>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function ReportBlock({ title, children }: { title: string; children: React.ReactNode }) {
+  return (
+    <div>
+      <h4 className="mb-2 text-sm font-bold text-[var(--navy)] dark:text-[var(--gold)]">{title}</h4>
+      {children}
+    </div>
+  );
+}
+
+function MiniStat({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-alt)] p-3">
+      <div className="text-xs text-[var(--dim)]">{label}</div>
+      <div className="mt-1 text-lg font-bold">{value}</div>
+    </div>
   );
 }
 
@@ -334,8 +737,10 @@ export function Clients() {
     queryKey: ["clients"],
     queryFn: () => api.listClients({ token }),
   });
+  const [search, setSearch] = useState("");
   const [clientModal, setClientModal] = useState<ClientRow | "new" | null>(null);
   const [confirmDel, setConfirmDel] = useState<ClientRow | null>(null);
+  const [statementClient, setStatementClient] = useState<ClientRow | null>(null);
   const delClient = useMutation({
     mutationFn: async (id: number) => await api.deleteClient({ token, id }),
     onSuccess: () => {
@@ -343,65 +748,98 @@ export function Clients() {
       setConfirmDel(null);
     },
   });
+  const q = search.trim().toLowerCase();
+  const filtered = (clientsQ.data?.clients ?? []).filter((c) => {
+    if (!q) return true;
+    return [c.name, c.phone, c.city, c.code]
+      .filter(Boolean)
+      .some((v) => v.toLowerCase().includes(q));
+  });
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="text-lg font-bold">العملاء</h2>
         <Btn variant="gold" onClick={() => setClientModal("new")}>
           <Plus size={16} /> عميل جديد
         </Btn>
+      </div>
+      <div className="relative">
+        <Search
+          size={16}
+          className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-[var(--dim)]"
+        />
+        <input
+          className={`${inputCls} pr-9`}
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          placeholder="ابحث بالاسم أو الجوال أو المدينة أو الكود..."
+          aria-label="بحث في العملاء"
+        />
       </div>
       {clientsQ.isLoading && <LoadingBox />}
       {clientsQ.isError && <ErrorBox message={errMsg(clientsQ.error)} />}
       {clientsQ.data && clientsQ.data.clients.length === 0 && (
         <EmptyState text="لا يوجد عملاء بعد — سجّل أول عميل عند قدومه" />
       )}
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-        {clientsQ.data?.clients.map((c) => (
-          <div
-            key={c.id}
-            className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4"
-          >
-            <div className="flex items-start justify-between gap-2">
-              <div>
-                <div className="font-bold">{c.name}</div>
-                <div className="mt-1 space-y-0.5 text-sm text-[var(--dim)]">
-                  {c.phone && (
-                    <div className="flex items-center gap-1">
-                      <Phone size={13} /> <span dir="ltr">{c.phone}</span>
+      {clientsQ.data && clientsQ.data.clients.length > 0 && filtered.length === 0 && (
+        <EmptyState text="لا توجد نتائج مطابقة للبحث" />
+      )}
+      {filtered.length > 0 && (
+        <div className="overflow-x-auto rounded-xl border border-[var(--border)] bg-[var(--surface)]">
+          <table className="w-full min-w-[760px] text-sm">
+            <thead>
+              <tr className="border-b-2 border-[var(--gold)] bg-[var(--navy)] text-right text-white">
+                <th className="p-3">الكود</th>
+                <th>اسم العميل</th>
+                <th>النوع</th>
+                <th>الجوال</th>
+                <th>المدينة</th>
+                <th>العقود</th>
+                <th>إجراءات</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filtered.map((c) => (
+                <tr key={c.id} className="border-b border-[var(--border)]">
+                  <td className="p-3 font-mono font-bold" dir="ltr">{c.code}</td>
+                  <td className="font-bold">{c.name}</td>
+                  <td>{c.clientType}</td>
+                  <td dir="ltr">{c.phone || "—"}</td>
+                  <td>{c.city || "—"}</td>
+                  <td>{c.contractsCount}</td>
+                  <td>
+                    <div className="flex flex-wrap gap-1 py-1">
+                      <Btn variant="soft" onClick={() => setClientModal(c)} ariaLabel="تعديل العميل">
+                        تعديل
+                      </Btn>
+                      <Btn variant="soft" onClick={() => setStatementClient(c)} ariaLabel="كشف حساب العميل">
+                        <FileText size={15} /> كشف حساب
+                      </Btn>
+                      <Btn
+                        variant="soft"
+                        onClick={() => setConfirmDel(c)}
+                        ariaLabel="حذف العميل"
+                      >
+                        <Trash2 size={15} />
+                      </Btn>
                     </div>
-                  )}
-                  {c.address && (
-                    <div className="flex items-center gap-1">
-                      <MapPin size={13} /> {c.address}
-                    </div>
-                  )}
-                  {c.taxNumber && <div>رقم ضريبي: {c.taxNumber}</div>}
-                  {c.openingBalance !== 0 && (
-                    <div>رصيد افتتاحي: {fmt(c.openingBalance)}</div>
-                  )}
-                </div>
-              </div>
-              <div className="flex gap-1">
-                <Btn variant="soft" onClick={() => setClientModal(c)} ariaLabel="تعديل العميل">
-                  تعديل
-                </Btn>
-                <Btn
-                  variant="soft"
-                  onClick={() => setConfirmDel(c)}
-                  ariaLabel="حذف العميل"
-                >
-                  <Trash2 size={15} />
-                </Btn>
-              </div>
-            </div>
-          </div>
-        ))}
-      </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
       {clientModal && (
         <ClientForm
           row={clientModal === "new" ? null : clientModal}
           onClose={() => setClientModal(null)}
+        />
+      )}
+      {statementClient && (
+        <ClientStatementModal
+          client={statementClient}
+          onClose={() => setStatementClient(null)}
         />
       )}
       {confirmDel && (
@@ -417,6 +855,56 @@ export function Clients() {
   );
 }
 
+// كشف حساب العميل — نفس بيانات getClientStatement المستخدمة في شاشة التقارير.
+function ClientStatementModal({ client, onClose }: { client: ClientRow; onClose: () => void }) {
+  const { token } = useSession();
+  const q = useQuery({
+    queryKey: ["statement", client.id],
+    queryFn: () => api.getClientStatement({ token, clientId: client.id }),
+  });
+  return (
+    <Modal title={`كشف حساب — ${client.name}`} onClose={onClose} wide>
+      {q.isLoading && <LoadingBox />}
+      {q.isError && <ErrorBox message={errMsg(q.error)} />}
+      {q.data && (
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[560px] text-sm">
+            <thead>
+              <tr className="border-b border-[var(--border)] text-right text-[var(--dim)]">
+                <th className="py-2">التاريخ</th>
+                <th>البيان</th>
+                <th>مدين</th>
+                <th>دائن</th>
+                <th>الرصيد</th>
+              </tr>
+            </thead>
+            <tbody>
+              {q.data.lines.map((l, i) => (
+                <tr key={i} className="border-b border-[var(--border)]">
+                  <td className="py-2">{fmtDate(l.date)}</td>
+                  <td className="font-medium">{l.description}</td>
+                  <td>{l.debit ? fmt(l.debit) : "—"}</td>
+                  <td>{l.credit ? fmt(l.credit) : "—"}</td>
+                  <td className="font-bold">{fmt(l.balance)}</td>
+                </tr>
+              ))}
+              <tr className="bg-[var(--surface-alt)] font-bold">
+                <td className="py-2" colSpan={2}>الإجمالي / الرصيد الختامي</td>
+                <td>{fmt(q.data.totalDebit)}</td>
+                <td>{fmt(q.data.totalCredit)}</td>
+                <td>{fmt(q.data.closingBalance)}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      )}
+      <div className="mt-4 flex justify-end">
+        <Btn variant="ghost" onClick={onClose}>إغلاق</Btn>
+      </div>
+    </Modal>
+  );
+}
+
 // ================================================================ reps
 export function Reps() {
   const { token } = useSession();
@@ -425,6 +913,7 @@ export function Reps() {
     queryKey: ["reps"],
     queryFn: () => api.listReps({ token }),
   });
+  const [search, setSearch] = useState("");
   const [repModal, setRepModal] = useState<RepRow | "new" | null>(null);
   const [confirmDel, setConfirmDel] = useState<RepRow | null>(null);
   const [delError, setDelError] = useState("");
@@ -440,13 +929,33 @@ export function Reps() {
       setConfirmDel(null);
     },
   });
+  const q = search.trim().toLowerCase();
+  const filtered = (repsQ.data?.reps ?? []).filter((r) => {
+    if (!q) return true;
+    return [r.name, r.mobile, r.letter]
+      .filter(Boolean)
+      .some((v) => v.toLowerCase().includes(q));
+  });
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="text-lg font-bold">المناديب</h2>
         <Btn variant="gold" onClick={() => setRepModal("new")}>
           <Plus size={16} /> مندوب جديد
         </Btn>
+      </div>
+      <div className="relative">
+        <Search
+          size={16}
+          className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-[var(--dim)]"
+        />
+        <input
+          className={`${inputCls} pr-9`}
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          placeholder="ابحث بالاسم أو الجوال أو الحرف..."
+          aria-label="بحث في المناديب"
+        />
       </div>
       {repsQ.isLoading && <LoadingBox />}
       {repsQ.isError && <ErrorBox message={errMsg(repsQ.error)} />}
@@ -454,62 +963,68 @@ export function Reps() {
       {repsQ.data && repsQ.data.reps.length === 0 && (
         <EmptyState text="لا يوجد مناديب بعد — سجّل أول مندوب" />
       )}
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-        {repsQ.data?.reps.map((r) => {
-          const address = [r.city, r.district, r.street]
-            .filter(Boolean)
-            .join(" — ");
-          return (
-            <div
-              key={r.id}
-              className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4"
-            >
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <span className="font-bold">{r.name}</span>
+      {repsQ.data && repsQ.data.reps.length > 0 && filtered.length === 0 && (
+        <EmptyState text="لا توجد نتائج مطابقة للبحث" />
+      )}
+      {filtered.length > 0 && (
+        <div className="overflow-x-auto rounded-xl border border-[var(--border)] bg-[var(--surface)]">
+          <table className="w-full min-w-[860px] text-sm">
+            <thead>
+              <tr className="border-b-2 border-[var(--gold)] bg-[var(--navy)] text-right text-white">
+                <th className="p-3">الحرف</th>
+                <th>الاسم</th>
+                <th>الجوال</th>
+                <th>الهوية الوطنية</th>
+                <th>المدينة</th>
+                <th>الحي</th>
+                <th>الشارع</th>
+                <th>العقود</th>
+                <th>إجراءات</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filtered.map((r) => (
+                <tr key={r.id} className="border-b border-[var(--border)]">
+                  <td className="p-3">
                     <span className="rounded-full bg-[var(--gold-soft)] px-2 py-0.5 text-xs font-bold text-[#7a5c00]">
-                      حرف المندوب: {r.letter}
+                      {r.letter}
                     </span>
-                  </div>
-                  <div className="mt-1 space-y-0.5 text-sm text-[var(--dim)]">
-                    {r.mobile && (
-                      <div className="flex items-center gap-1">
-                        <Phone size={13} /> <span dir="ltr">{r.mobile}</span>
-                      </div>
-                    )}
-                    {r.nationalId && <div>رقم الهوية: {r.nationalId}</div>}
-                    {address && (
-                      <div className="flex items-center gap-1">
-                        <MapPin size={13} /> {address}
-                      </div>
-                    )}
-                    <div>عدد العقود: {r.contractCount}</div>
-                    <div>
+                  </td>
+                  <td>
+                    <div className="font-bold">{r.name}</div>
+                    <div className="text-xs text-[var(--dim)]">
                       العقد التالي:{" "}
                       <span className="font-mono font-bold text-[var(--text)]">
                         {r.nextSerial}
                       </span>
                     </div>
-                  </div>
-                </div>
-                <div className="flex gap-1">
-                  <Btn variant="soft" onClick={() => setRepModal(r)} ariaLabel="تعديل المندوب">
-                    تعديل
-                  </Btn>
-                  <Btn
-                    variant="soft"
-                    onClick={() => setConfirmDel(r)}
-                    ariaLabel="حذف المندوب"
-                  >
-                    <Trash2 size={15} />
-                  </Btn>
-                </div>
-              </div>
-            </div>
-          );
-        })}
-      </div>
+                  </td>
+                  <td dir="ltr">{r.mobile || "—"}</td>
+                  <td dir="ltr">{r.nationalId || "—"}</td>
+                  <td>{r.city || "—"}</td>
+                  <td>{r.district || "—"}</td>
+                  <td>{r.street || "—"}</td>
+                  <td>{r.contractCount}</td>
+                  <td>
+                    <div className="flex flex-wrap gap-1 py-1">
+                      <Btn variant="soft" onClick={() => setRepModal(r)} ariaLabel="تعديل المندوب">
+                        تعديل
+                      </Btn>
+                      <Btn
+                        variant="soft"
+                        onClick={() => setConfirmDel(r)}
+                        ariaLabel="حذف المندوب"
+                      >
+                        <Trash2 size={15} />
+                      </Btn>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
       {repModal && (
         <RepForm
           row={repModal === "new" ? null : repModal}
@@ -623,7 +1138,7 @@ function RepForm({ row, onClose }: { row: RepRow | null; onClose: () => void }) 
 }
 
 // ================================================================ projects
-export function Projects() {
+export function Projects({ go }: { go?: (s: ScreenKey) => void }) {
   const { token } = useSession();
   const qc = useQueryClient();
   const clientsQ = useQuery({
@@ -642,6 +1157,9 @@ export function Projects() {
   const [assignFor, setAssignFor] = useState<ProjectRow | null>(null);
   const [mediaFor, setMediaFor] = useState<ProjectRow | null>(null);
   const [confirmDel, setConfirmDel] = useState<ProjectRow | null>(null);
+  const [quoteHint, setQuoteHint] = useState<number | null>(null);
+  const [noAssignError, setNoAssignError] = useState("");
+  const [noAssignBusy, setNoAssignBusy] = useState<number | null>(null);
   const [decision, setDecision] = useState<{
     project: ProjectRow;
     decision: "accepted" | "rejected";
@@ -654,6 +1172,18 @@ export function Projects() {
       invalidate();
       setConfirmDel(null);
     },
+  });
+  // عدم الإسناد (الملاحظة 3): يتيح عمل عرض سعر دون إسناد فنيين.
+  const setNoAssignment = useMutation({
+    mutationFn: async (args: { projectId: number; noAssignment: boolean }) =>
+      await api.setNoAssignment({ token, projectId: args.projectId, noAssignment: args.noAssignment }),
+    onMutate: (args) => {
+      setNoAssignBusy(args.projectId);
+      setNoAssignError("");
+    },
+    onSuccess: () => invalidate(),
+    onError: (e) => setNoAssignError(errMsg(e)),
+    onSettled: () => setNoAssignBusy(null),
   });
 
   return (
@@ -675,6 +1205,7 @@ export function Projects() {
         </div>
         {projectsQ.isLoading && <LoadingBox />}
         {projectsQ.isError && <ErrorBox message={errMsg(projectsQ.error)} />}
+        {noAssignError && <ErrorBox message={noAssignError} />}
         {projectsQ.data && projectsQ.data.projects.length === 0 && (
           <EmptyState text="لا توجد مشاريع بعد" />
         )}
@@ -694,6 +1225,9 @@ export function Projects() {
                       </span>
                       <span className="font-bold">{p.type}</span>
                       {st && <Badge tone={st.tone}>{st.label}</Badge>}
+                      {p.noAssignment && (
+                        <Badge tone="bg-violet-200 text-violet-900">بدون إسناد</Badge>
+                      )}
                     </div>
                     <div className="mt-1 text-sm text-[var(--dim)]">
                       العميل: {p.clientName}
@@ -715,6 +1249,27 @@ export function Projects() {
                     <Btn variant="soft" onClick={() => setAssignFor(p)}>
                       <UserPlus size={15} /> إسناد فنيين
                     </Btn>
+                    {p.noAssignment ? (
+                      <Btn
+                        variant="soft"
+                        disabled={noAssignBusy === p.id}
+                        onClick={() =>
+                          setNoAssignment.mutate({ projectId: p.id, noAssignment: false })
+                        }
+                      >
+                        إلغاء عدم الإسناد
+                      </Btn>
+                    ) : (
+                      <Btn
+                        variant="soft"
+                        disabled={noAssignBusy === p.id}
+                        onClick={() =>
+                          setNoAssignment.mutate({ projectId: p.id, noAssignment: true })
+                        }
+                      >
+                        عدم الإسناد
+                      </Btn>
+                    )}
                     <Btn variant="soft" onClick={() => setMediaFor(p)}>
                       <Camera size={15} /> وسائط الموقع
                     </Btn>
@@ -783,6 +1338,31 @@ export function Projects() {
                     الآن إنشاء عرض السعر من شاشة عروض الأسعار.
                   </p>
                 )}
+                {p.noAssignment && p.status !== "inspection_accepted" && (
+                  <p className="mt-2 text-sm text-violet-700 dark:text-violet-300">
+                    هذا المشروع بدون إسناد — يمكن إنشاء عرض السعر دون انتظار
+                    إسناد فنيين أو قبول معاينة.
+                  </p>
+                )}
+                {(p.status === "inspection_accepted" || p.noAssignment) && (
+                  <div className="mt-3 flex flex-wrap items-center gap-2">
+                    <Btn
+                      variant="gold"
+                      onClick={() => {
+                        if (go) go("quotations");
+                        else setQuoteHint(p.id);
+                      }}
+                    >
+                      <FileText size={15} /> عمل عرض سعر
+                    </Btn>
+                    {quoteHint === p.id && !go && (
+                      <span className="text-sm text-[var(--dim)]">
+                        انتقل إلى شاشة «عروض الأسعار» من القائمة الجانبية واختر
+                        المشروع {p.serial}.
+                      </span>
+                    )}
+                  </div>
+                )}
               </article>
             );
           })}
@@ -832,20 +1412,34 @@ function ClientForm({ row, onClose }: { row: ClientRow | null; onClose: () => vo
   const { token } = useSession();
   const qc = useQueryClient();
   const [name, setName] = useState(row?.name ?? "");
+  const [clientType, setClientType] = useState<ClientType>(row?.clientType ?? "شركة");
   const [phone, setPhone] = useState(row?.phone ?? "");
+  const [crNumber, setCrNumber] = useState(row?.crNumber ?? "");
   const [taxNumber, setTaxNumber] = useState(row?.taxNumber ?? "");
-  const [address, setAddress] = useState(row?.address ?? "");
-  const [openingBalance, setOpeningBalance] = useState(String(row?.openingBalance ?? 0));
+  const [email, setEmail] = useState(row?.email ?? "");
+  const [city, setCity] = useState(row?.city ?? "");
+  const [district, setDistrict] = useState(row?.district ?? "");
+  const [street, setStreet] = useState(row?.street ?? "");
+  const [buildingNumber, setBuildingNumber] = useState(row?.buildingNumber ?? "");
+  const [subNumber, setSubNumber] = useState(row?.subNumber ?? "");
+  const [postalCode, setPostalCode] = useState(row?.postalCode ?? "");
   const [error, setError] = useState("");
   const save = useMutation({
     mutationFn: async () => {
       const payload = {
         token,
         name: name.trim(),
+        clientType,
         phone,
+        crNumber,
         taxNumber,
-        address,
-        openingBalance: Number(openingBalance) || 0,
+        email,
+        city,
+        district,
+        street,
+        buildingNumber,
+        subNumber,
+        postalCode,
       };
       return row
         ? await api.updateClient({ ...payload, id: row.id })
@@ -872,19 +1466,55 @@ function ClientForm({ row, onClose }: { row: ClientRow | null; onClose: () => vo
           <input {...FIELDS.createClient.name} className={inputCls} value={name} onChange={(e) => setName(e.target.value)} />
         </Field>
         <div className="grid grid-cols-2 gap-3">
+          <Field label="نوع العميل">
+            <select
+              className={inputCls}
+              value={clientType}
+              onChange={(e) => setClientType(e.target.value as ClientType)}
+              aria-label="نوع العميل"
+            >
+              {CLIENT_TYPES.map((t) => (
+                <option key={t} value={t}>{t}</option>
+              ))}
+            </select>
+          </Field>
           <Field label="رقم الجوال">
             <input {...FIELDS.createClient.phone} className={inputCls} value={phone} onChange={(e) => setPhone(e.target.value)} dir="ltr" />
           </Field>
-          <Field label="الرقم الضريبي (اختياري)">
+        </div>
+        <div className="grid grid-cols-2 gap-3">
+          <Field label="السجل التجاري">
+            <input className={inputCls} value={crNumber} onChange={(e) => setCrNumber(e.target.value)} dir="ltr" />
+          </Field>
+          <Field label="الرقم الضريبي">
             <input {...FIELDS.createClient.taxNumber} className={inputCls} value={taxNumber} onChange={(e) => setTaxNumber(e.target.value)} dir="ltr" />
           </Field>
         </div>
-        <Field label="العنوان">
-          <input {...FIELDS.createClient.address} className={inputCls} value={address} onChange={(e) => setAddress(e.target.value)} />
+        <Field label="البريد الإلكتروني">
+          <input className={inputCls} type="email" value={email} onChange={(e) => setEmail(e.target.value)} dir="ltr" />
         </Field>
-        <Field label="رصيد افتتاحي (مديونية سابقة)">
-          <input {...FIELDS.createClient.openingBalance} className={inputCls} type="number" value={openingBalance} onChange={(e) => setOpeningBalance(e.target.value)} dir="ltr" />
-        </Field>
+        <div className="grid grid-cols-3 gap-3">
+          <Field label="المدينة">
+            <input className={inputCls} value={city} onChange={(e) => setCity(e.target.value)} />
+          </Field>
+          <Field label="الحي">
+            <input className={inputCls} value={district} onChange={(e) => setDistrict(e.target.value)} />
+          </Field>
+          <Field label="الشارع">
+            <input className={inputCls} value={street} onChange={(e) => setStreet(e.target.value)} />
+          </Field>
+        </div>
+        <div className="grid grid-cols-3 gap-3">
+          <Field label="رقم المبنى">
+            <input className={inputCls} value={buildingNumber} onChange={(e) => setBuildingNumber(e.target.value)} dir="ltr" />
+          </Field>
+          <Field label="الرقم الفرعي">
+            <input className={inputCls} value={subNumber} onChange={(e) => setSubNumber(e.target.value)} dir="ltr" />
+          </Field>
+          <Field label="رمز البريد">
+            <input className={inputCls} value={postalCode} onChange={(e) => setPostalCode(e.target.value)} dir="ltr" />
+          </Field>
+        </div>
         {error && <ErrorBox message={error} />}
         <div className="flex justify-end gap-2 pt-1">
           <Btn variant="ghost" onClick={onClose}>إلغاء</Btn>

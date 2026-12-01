@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { CheckCircle2, FileText, PackageCheck, Plus, Printer, RotateCcw, Trash2, Upload } from "lucide-react";
+import { Ban, CalendarDays, CheckCircle2, Eye, FileText, PackageCheck, Plus, Printer, RotateCcw, Trash2, Upload } from "lucide-react";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../../server/src/actions";
 import { api, type ApiResponse } from "../api";
@@ -16,6 +16,7 @@ LetterheadDoc,
 LoadingBox,
 Modal,
 inputCls,
+useCan,
 usePrint,
 useSession,
 } from "../ui";
@@ -321,11 +322,34 @@ function ReturnHistory({ quotationId }: { quotationId: number }) {
 }
 
 // ================================================================ contracts
+export const CONTRACT_STATUSES = [
+  "ساري",
+  "قارب على الانتهاء",
+  "لم يبدأ",
+  "منتهي",
+  "ملغي",
+] as const;
+export type ContractStatus = (typeof CONTRACT_STATUSES)[number];
+
 const CONTRACT_STATUS: Record<string, { label: string; tone: string }> = {
-  prepared: { label: "قيد التجهيز", tone: "bg-amber-200 text-amber-900" },
-  signed: { label: "موقّع", tone: "bg-emerald-200 text-emerald-900" },
-  cancelled: { label: "ملغي", tone: "bg-zinc-300 text-zinc-800" },
+  "ساري": { label: "ساري", tone: "bg-emerald-200 text-emerald-900" },
+  "قارب على الانتهاء": { label: "قارب على الانتهاء", tone: "bg-amber-200 text-amber-900" },
+  "لم يبدأ": { label: "لم يبدأ", tone: "bg-slate-200 text-slate-800" },
+  "منتهي": { label: "منتهي", tone: "bg-zinc-300 text-zinc-800" },
+  "ملغي": { label: "ملغي", tone: "bg-red-200 text-red-900" },
+  // قيم قديمة (قبل 001.003) — تُعرض بقيمتها العربية الجديدة.
+  prepared: { label: "لم يبدأ", tone: "bg-slate-200 text-slate-800" },
+  signed: { label: "ساري", tone: "bg-emerald-200 text-emerald-900" },
+  cancelled: { label: "ملغي", tone: "bg-red-200 text-red-900" },
 };
+
+/** يوحّد حالة العقد (قديمة أو جديدة) إلى إحدى القيم العربية الخمس. */
+function normalizeContractStatus(status: string): ContractStatus {
+  const label = CONTRACT_STATUS[status]?.label;
+  return (CONTRACT_STATUSES as readonly string[]).includes(label ?? "")
+    ? (label as ContractStatus)
+    : "لم يبدأ";
+}
 
 type ContractRow = ApiResponse<typeof api, "listContracts">["contracts"][number];
 
@@ -371,9 +395,10 @@ export function Contracts() {
   const [quotationId, setQuotationId] = useState(0);
   const [repId, setRepId] = useState(0);
   const [type, setType] = useState<string>("عقود صيانة");
-  const [title, setTitle] = useState("");
-  const [templateId, setTemplateId] = useState(0);
-  const [templateTouched, setTemplateTouched] = useState(false);
+  const [city, setCity] = useState("");
+  const [district, setDistrict] = useState("");
+  const [street, setStreet] = useState("");
+  const [crNumber, setCrNumber] = useState("");
   const [startDateHijri, setStartDateHijri] = useState("");
   const [endDateHijri, setEndDateHijri] = useState("");
   const [datesTouched, setDatesTouched] = useState(false);
@@ -382,10 +407,30 @@ export function Contracts() {
   const [docBusy, setDocBusy] = useState(false);
   const [cardBusy, setCardBusy] = useState<number | null>(null);
   const [createdSerial, setCreatedSerial] = useState("");
+  const [search, setSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState("");
+  const [preview, setPreview] = useState<{ contract: ContractRow; node: ReactNode } | null>(null);
+  const [datesFor, setDatesFor] = useState<ContractRow | null>(null);
+  const [confirmCancel, setConfirmCancel] = useState<ContractRow | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<ContractRow | null>(null);
   const updateStatus = useMutation({
-    mutationFn: async (args: { id: number; status: "prepared" | "signed" | "cancelled" }) =>
+    mutationFn: async (args: { id: number; status: ContractStatus }) =>
       await api.updateContractStatus({ token, ...args }),
     onSuccess: () => void qc.invalidateQueries(),
+    onError: (e) => setDocError(errMsg(e)),
+  });
+  const deleteContract = useMutation({
+    mutationFn: async (id: number) => await api.deleteContract({ token, id }),
+    onSuccess: () => {
+      void qc.invalidateQueries();
+      setConfirmDelete(null);
+      setDocError("");
+    },
+    onError: (e) => {
+      // الخادم يمنع حذف عقد أُنجز عليه عمل — تُعرض رسالته كما هي.
+      setDocError(errMsg(e));
+      setConfirmDelete(null);
+    },
   });
   const create = useMutation({
     mutationFn: async () =>
@@ -394,7 +439,10 @@ export function Contracts() {
         quotationId,
         repId,
         type: type as (typeof CONTRACT_TYPES)[number],
-        title: title.trim(),
+        city: city.trim(),
+        district: district.trim(),
+        street: street.trim(),
+        crNumber: crNumber.trim(),
         ...(startDateHijri.trim()
           ? { startDateHijri: startDateHijri.trim() }
           : {}),
@@ -409,9 +457,10 @@ export function Contracts() {
       setError("");
       setQuotationId(0);
       setRepId(0);
-      setTitle("");
-      setTemplateId(0);
-      setTemplateTouched(false);
+      setCity("");
+      setDistrict("");
+      setStreet("");
+      setCrNumber("");
       setStartDateHijri("");
       setEndDateHijri("");
       setDatesTouched(false);
@@ -426,15 +475,6 @@ export function Contracts() {
   const selectedRep = repsQ.data?.reps.find((r) => r.id === repId);
   const defaultTemplate =
     templatesQ.data?.templates.find((t) => t.isDefault) ?? null;
-  const selectedTemplate =
-    templatesQ.data?.templates.find((t) => t.id === templateId) ?? null;
-
-  // الاختيار الافتراضي لقالب العقد: القالب الافتراضي إن وُجد، وإلا المدمج.
-  useEffect(() => {
-    if (createOpen && !templateTouched && defaultTemplate) {
-      setTemplateId(defaultTemplate.id);
-    }
-  }, [createOpen, templateTouched, defaultTemplate]);
 
   // تواريخ العقد الافتراضية (هجري): البدء اليوم، والانتهاء بعد مدة الصيانة
   // في العرض المختار (أو 12 شهرًا) — وتُعاد حسابها عند تغيير العرض ما لم
@@ -453,9 +493,10 @@ export function Contracts() {
   const openCreate = () => {
     setQuotationId(0);
     setRepId(0);
-    setTitle("");
-    setTemplateId(0);
-    setTemplateTouched(false);
+    setCity("");
+    setDistrict("");
+    setStreet("");
+    setCrNumber("");
     setStartDateHijri("");
     setEndDateHijri("");
     setDatesTouched(false);
@@ -463,6 +504,13 @@ export function Contracts() {
     setDocError("");
     setCreateOpen(true);
   };
+
+  // عنوان العقد يُركَّب من المدينة/الحي/الشارع (الخادم يركّب العنوان
+  // النهائي بنفس الأجزاء عند الإنشاء) — يُستخدم لمعاينة/طباعة العقد
+  // قبل إنشائه فقط، ولا يُرسل كحقل title.
+  const formTitle = [city.trim(), district.trim(), street.trim()]
+    .filter(Boolean)
+    .join(" — ");
 
   const buildDocData = (): ContractDocData | null => {
     if (!selectedQuote || !selectedRep) return null;
@@ -472,15 +520,52 @@ export function Contracts() {
     return buildContractDocData({
       serial: selectedRep.nextSerial,
       type,
-      title: title.trim(),
+      title: formTitle,
       clientName: selectedQuote.clientName,
       clientTaxNumber: client?.taxNumber || undefined,
-      clientAddress: client?.address || undefined,
+      clientCrNumber: crNumber.trim() || undefined,
+      clientPhone: client?.phone || undefined,
+      clientCity: city.trim() || undefined,
+      clientDistrict: district.trim() || undefined,
+      clientStreet: street.trim() || undefined,
+      clientAddress: formTitle || client?.address || undefined,
       projectSerial: selectedQuote.projectSerial,
       durationMonths:
         selectedQuote.maintenanceMonths > 0
           ? selectedQuote.maintenanceMonths
           : null,
+      hijriDate: startDateHijri.trim() || undefined,
+      endDateHijri: endDateHijri.trim() || undefined,
+    });
+  };
+
+  // بيانات مستند عقد قائم — من صف القائمة (يحمل المدينة/الحي/الشارع
+  // والسجل التجاري) مع الرجوع لصف العميل للرقم الضريبي والجوال.
+  const docDataForContract = (c: ContractRow): ContractDocData => {
+    const quote = quotesQ.data?.quotations.find((x) => x.id === c.quotationId);
+    const client = quote
+      ? clientsQ.data?.clients.find((cl) => cl.id === quote.clientId)
+      : clientsQ.data?.clients.find((cl) => cl.name === c.clientName);
+    const address = [c.city, c.district, c.street]
+      .filter(Boolean)
+      .join(" — ");
+    return buildContractDocData({
+      serial: c.serial,
+      type: c.type,
+      title: c.title,
+      clientName: c.clientName,
+      clientTaxNumber: client?.taxNumber || undefined,
+      clientCrNumber: c.crNumber || undefined,
+      clientPhone: client?.phone || undefined,
+      clientCity: c.city || undefined,
+      clientDistrict: c.district || undefined,
+      clientStreet: c.street || undefined,
+      clientAddress: address || client?.address || undefined,
+      projectSerial: c.projectSerial || undefined,
+      durationMonths:
+        quote && quote.maintenanceMonths > 0 ? quote.maintenanceMonths : null,
+      hijriDate: c.startDateHijri || undefined,
+      endDateHijri: c.endDateHijri || undefined,
     });
   };
 
@@ -506,14 +591,15 @@ export function Contracts() {
     }
   };
 
-  // الطباعة: القالب المرفوع يُعرض عبر mammoth، وعند فشله يُعرض المدمج.
-  const printFor = async (
+  // عقدة عرض مستند العقد — تُستخدم للطباعة وللمعاينة داخل نافذة منبثقة.
+  // القالب المرفوع يُعرض عبر mammoth، وعند فشله يُعرض المدمج مع تنبيه.
+  const contractDocNode = async (
     data: ContractDocData,
     template: ContractTemplateRow | null,
     repName: string,
     repLetter: string,
     quotationSerial: string,
-  ) => {
+  ): Promise<ReactNode> => {
     if (template) {
       try {
         const t = await api.getTemplate({ token, id: template.id });
@@ -524,8 +610,7 @@ export function Contracts() {
         );
         const filled = await blob.arrayBuffer();
         const { value: html } = await convertToHtml({ arrayBuffer: filled });
-        print(
-          `عقد ${data.serial}`,
+        return (
           <div
             dir="rtl"
             style={{
@@ -539,27 +624,37 @@ export function Contracts() {
               margin: "0 auto",
             }}
             dangerouslySetInnerHTML={{ __html: html }}
-          />,
+          />
         );
-        return;
       } catch {
-        print(
-          `عقد ${data.serial}`,
+        return (
           <LetterheadDoc>
             <ContractPrintDoc
               data={data}
               notice="تعذّر عرض القالب المرفوع للطباعة — يُعرض التخطيط المدمج بدلًا منه."
             />
-          </LetterheadDoc>,
+          </LetterheadDoc>
         );
-        return;
       }
     }
-    print(
-      `عقد ${data.serial}`,
+    return (
       <LetterheadDoc>
         <ContractPrintDoc data={data} />
-      </LetterheadDoc>,
+      </LetterheadDoc>
+    );
+  };
+
+  // الطباعة: نفس عقدة المعاينة تُرسل إلى الطابعة.
+  const printFor = async (
+    data: ContractDocData,
+    template: ContractTemplateRow | null,
+    repName: string,
+    repLetter: string,
+    quotationSerial: string,
+  ) => {
+    print(
+      `عقد ${data.serial}`,
+      await contractDocNode(data, template, repName, repLetter, quotationSerial),
     );
   };
 
@@ -571,13 +666,13 @@ export function Contracts() {
     try {
       await wordFor(
         data,
-        selectedTemplate,
+        defaultTemplate,
         selectedRep.name,
         selectedRep.letter,
         selectedQuote.serial,
       );
     } catch (e) {
-      setDocError(selectedTemplate ? templateErrorMessage(e) : errMsg(e));
+      setDocError(defaultTemplate ? templateErrorMessage(e) : errMsg(e));
     } finally {
       setDocBusy(false);
     }
@@ -591,13 +686,13 @@ export function Contracts() {
     try {
       await printFor(
         data,
-        selectedTemplate,
+        defaultTemplate,
         selectedRep.name,
         selectedRep.letter,
         selectedQuote.serial,
       );
     } catch (e) {
-      setDocError(selectedTemplate ? templateErrorMessage(e) : errMsg(e));
+      setDocError(defaultTemplate ? templateErrorMessage(e) : errMsg(e));
     } finally {
       setDocBusy(false);
     }
@@ -607,14 +702,7 @@ export function Contracts() {
     setDocError("");
     setCardBusy(c.id);
     try {
-      const data = buildContractDocData({
-        serial: c.serial,
-        type: c.type,
-        title: c.title,
-        clientName: c.clientName,
-        projectSerial: c.projectSerial || undefined,
-        durationMonths: null,
-      });
+      const data = docDataForContract(c);
       await wordFor(data, defaultTemplate, c.repName, c.repLetter, c.quotationSerial);
     } catch (e) {
       setDocError(defaultTemplate ? templateErrorMessage(e) : errMsg(e));
@@ -627,15 +715,28 @@ export function Contracts() {
     setDocError("");
     setCardBusy(c.id);
     try {
-      const data = buildContractDocData({
-        serial: c.serial,
-        type: c.type,
-        title: c.title,
-        clientName: c.clientName,
-        projectSerial: c.projectSerial || undefined,
-        durationMonths: null,
-      });
+      const data = docDataForContract(c);
       await printFor(data, defaultTemplate, c.repName, c.repLetter, c.quotationSerial);
+    } catch (e) {
+      setDocError(defaultTemplate ? templateErrorMessage(e) : errMsg(e));
+    } finally {
+      setCardBusy(null);
+    }
+  };
+
+  const handlePreview = async (c: ContractRow) => {
+    setDocError("");
+    setCardBusy(c.id);
+    try {
+      const data = docDataForContract(c);
+      const node = await contractDocNode(
+        data,
+        defaultTemplate,
+        c.repName,
+        c.repLetter,
+        c.quotationSerial,
+      );
+      setPreview({ contract: c, node });
     } catch (e) {
       setDocError(defaultTemplate ? templateErrorMessage(e) : errMsg(e));
     } finally {
@@ -662,70 +763,174 @@ export function Contracts() {
       {q.data && q.data.contracts.length === 0 && (
         <EmptyState text="لا توجد عقود بعد — تُنشأ عقود الصيانة تلقائيًا عند تعميد عرض يشمل صيانة" />
       )}
-      <div className="space-y-2">
-        {q.data?.contracts.map((c) => {
-          const st = CONTRACT_STATUS[c.status] ?? CONTRACT_STATUS.prepared;
-          return (
-            <div key={c.id} className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-mono font-bold">{c.serial}</span>
-                  <span className="font-bold">{c.type}</span>
-                  {st && <Badge tone={st.tone}>{st.label}</Badge>}
-                  {c.autoCreated && (
-                    <Badge tone="bg-[var(--gold-soft)] text-[#7a5c00]">أُنشئ تلقائيًا عند التعميد</Badge>
-                  )}
-                </div>
-                <div className="mt-0.5 text-sm text-[var(--dim)]">
-                  {c.title} — العميل: {c.clientName}
-                  {c.quotationSerial && ` — عرض ${c.quotationSerial}`}
-                  {c.projectSerial && ` — مشروع ${c.projectSerial}`}
-                  {c.repName && ` — المندوب: ${c.repName}`}
-                </div>
-                {(c.startDateHijri || c.endDateHijri) && (
-                  <div className="mt-0.5 text-sm">
-                    من{" "}
-                    {c.startDateHijri
-                      ? formatHijriDisplay(c.startDateHijri)
-                      : "—"}{" "}
-                    إلى{" "}
-                    {c.endDateHijri
-                      ? formatHijriDisplay(c.endDateHijri)
-                      : "—"}
-                  </div>
-                )}
+      {q.data && q.data.contracts.length > 0 && (
+        <>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              className={`${inputCls} min-w-52 flex-1`}
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="ابحث برقم العقد أو اسم العميل أو النوع…"
+              aria-label="بحث في العقود"
+            />
+            <select
+              className={`${inputCls} w-auto`}
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value)}
+              aria-label="تصفية حسب الحالة"
+            >
+              <option value="">كل الحالات</option>
+              {CONTRACT_STATUSES.map((s) => (
+                <option key={s} value={s}>{s}</option>
+              ))}
+            </select>
+          </div>
+          {(() => {
+            const query = search.trim().toLowerCase();
+            const filtered = q.data.contracts.filter((c) => {
+              if (statusFilter && normalizeContractStatus(c.status) !== statusFilter)
+                return false;
+              if (!query) return true;
+              return (
+                c.serial.toLowerCase().includes(query) ||
+                c.clientName.toLowerCase().includes(query) ||
+                c.type.toLowerCase().includes(query)
+              );
+            });
+            if (filtered.length === 0)
+              return <EmptyState text="لا توجد عقود مطابقة للبحث أو التصفية" />;
+            return (
+              <div className="overflow-x-auto rounded-xl border border-[var(--border)] bg-[var(--surface)]">
+                <table className="w-full min-w-[880px] border-collapse text-sm">
+                  <thead>
+                    <tr className="border-b border-[var(--border)] bg-[var(--surface-alt)] text-start">
+                      <th className="px-3 py-2.5 font-bold">رقم العقد</th>
+                      <th className="px-3 py-2.5 font-bold">العميل</th>
+                      <th className="px-3 py-2.5 font-bold">النوع</th>
+                      <th className="px-3 py-2.5 font-bold">البداية</th>
+                      <th className="px-3 py-2.5 font-bold">النهاية</th>
+                      <th className="px-3 py-2.5 font-bold">الزيارات</th>
+                      <th className="px-3 py-2.5 font-bold">الحالة</th>
+                      <th className="px-3 py-2.5 font-bold">إجراءات</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filtered.map((c) => {
+                      const status = normalizeContractStatus(c.status);
+                      const st = CONTRACT_STATUS[status];
+                      return (
+                        <tr key={c.id} className="border-b border-[var(--border)] align-top last:border-b-0">
+                          <td className="px-3 py-2.5">
+                            <span className="font-mono font-bold">{c.serial}</span>
+                            {c.autoCreated && (
+                              <div className="text-[11px] text-[var(--dim)]">أُنشئ تلقائيًا</div>
+                            )}
+                          </td>
+                          <td className="px-3 py-2.5 font-medium">{c.clientName}</td>
+                          <td className="px-3 py-2.5">{c.type}</td>
+                          <td className="whitespace-nowrap px-3 py-2.5" dir="ltr">
+                            {c.startDateHijri ? formatHijriDisplay(c.startDateHijri) : "—"}
+                          </td>
+                          <td className="whitespace-nowrap px-3 py-2.5" dir="ltr">
+                            {c.endDateHijri ? formatHijriDisplay(c.endDateHijri) : "—"}
+                          </td>
+                          <td className="whitespace-nowrap px-3 py-2.5">
+                            {c.visitsDone ?? 0} / {c.visitsTotal ?? 0}
+                          </td>
+                          <td className="px-3 py-2.5">
+                            <select
+                              {...FIELDS.updateContractStatus.status}
+                              className={`${inputCls} w-auto rounded-full px-2 py-1 text-xs font-bold ${st?.tone ?? ""}`}
+                              value={status}
+                              aria-label={`حالة العقد ${c.serial}`}
+                              disabled={updateStatus.isPending}
+                              onChange={(e) =>
+                                updateStatus.mutate({
+                                  id: c.id,
+                                  status: e.target.value as ContractStatus,
+                                })
+                              }
+                            >
+                              {CONTRACT_STATUSES.map((s) => (
+                                <option key={s} value={s}>{s}</option>
+                              ))}
+                            </select>
+                          </td>
+                          <td className="px-3 py-2.5">
+                            <div className="flex flex-wrap gap-1">
+                              <Btn variant="soft" className="px-2 py-1 text-xs" disabled={cardBusy === c.id} onClick={() => void handlePreview(c)}>
+                                <Eye size={13} /> معاينة
+                              </Btn>
+                              <Btn variant="soft" className="px-2 py-1 text-xs" disabled={cardBusy === c.id} onClick={() => void handleCardPrint(c)}>
+                                <Printer size={13} /> طباعة
+                              </Btn>
+                              <Btn variant="soft" className="px-2 py-1 text-xs" disabled={cardBusy === c.id} onClick={() => void handleCardWord(c)}>
+                                <FileText size={13} /> Word
+                              </Btn>
+                              <Btn variant="soft" className="px-2 py-1 text-xs" onClick={() => setDatesFor(c)}>
+                                <CalendarDays size={13} /> تعديل التواريخ
+                              </Btn>
+                              {status !== "ملغي" && (
+                                <Btn variant="soft" className="px-2 py-1 text-xs" onClick={() => setConfirmCancel(c)}>
+                                  <Ban size={13} /> إلغاء العقد
+                                </Btn>
+                              )}
+                              <Btn variant="ghost" className="px-2 py-1 text-xs" onClick={() => setConfirmDelete(c)} ariaLabel={`حذف العقد ${c.serial}`}>
+                                <Trash2 size={13} /> حذف
+                              </Btn>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
               </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <Btn variant="soft" disabled={cardBusy === c.id} onClick={() => void handleCardWord(c)}>
-                  <FileText size={14} /> Word
-                </Btn>
-                <Btn variant="soft" disabled={cardBusy === c.id} onClick={() => void handleCardPrint(c)}>
-                  <Printer size={14} /> طباعة / PDF
-                </Btn>
-                <select
-                  {...FIELDS.updateContractStatus.status}
-                  className={`${inputCls} w-auto`}
-                  value={c.status}
-                  aria-label={`حالة العقد ${c.serial}`}
-                  onChange={(e) =>
-                    updateStatus.mutate({
-                      id: c.id,
-                      status: e.target.value as "prepared" | "signed" | "cancelled",
-                    })
-                  }
-                >
-                  <option value="prepared">قيد التجهيز</option>
-                  <option value="signed">موقّع</option>
-                  <option value="cancelled">ملغي</option>
-                </select>
-              </div>
-              </div>
-              <ContractDatesEditor contract={c} />
-            </div>
-          );
-        })}
-      </div>
+            );
+          })()}
+        </>
+      )}
+      {datesFor && (
+        <Modal title={`تعديل تواريخ العقد ${datesFor.serial}`} onClose={() => setDatesFor(null)}>
+          <ContractDatesEditor contract={datesFor} autoOpen onClose={() => setDatesFor(null)} />
+        </Modal>
+      )}
+      {preview && (
+        <Modal title={`معاينة العقد ${preview.contract.serial} — ${preview.contract.clientName}`} onClose={() => setPreview(null)} wide>
+          <div className="mb-3 flex flex-wrap gap-2">
+            <Btn variant="soft" disabled={cardBusy === preview.contract.id} onClick={() => void handleCardPrint(preview.contract)}>
+              <Printer size={15} /> طباعة
+            </Btn>
+            <Btn variant="soft" disabled={cardBusy === preview.contract.id} onClick={() => void handleCardWord(preview.contract)}>
+              <FileText size={15} /> Word
+            </Btn>
+          </div>
+          <div className="overflow-auto rounded-xl border border-[var(--border)] bg-white">
+            {preview.node}
+          </div>
+        </Modal>
+      )}
+      {confirmCancel && (
+        <Confirm
+          text={`إلغاء العقد ${confirmCancel.serial} (${confirmCancel.clientName})؟ ستتغير حالته إلى «ملغي».`}
+          confirmLabel="إلغاء العقد"
+          onCancel={() => setConfirmCancel(null)}
+          onConfirm={() => {
+            updateStatus.mutate({ id: confirmCancel.id, status: "ملغي" });
+            setConfirmCancel(null);
+          }}
+          busy={updateStatus.isPending}
+        />
+      )}
+      {confirmDelete && (
+        <Confirm
+          text={`حذف العقد ${confirmDelete.serial} (${confirmDelete.clientName}) نهائيًا؟ لا يمكن حذف عقد أُنجز عليه عمل.`}
+          confirmLabel="حذف نهائي"
+          onCancel={() => setConfirmDelete(null)}
+          onConfirm={() => deleteContract.mutate(confirmDelete.id)}
+          busy={deleteContract.isPending}
+        />
+      )}
       {createOpen && (
         <Modal title="تجهيز عقد جديد" onClose={() => setCreateOpen(false)}>
           <div className="space-y-3">
@@ -761,20 +966,22 @@ export function Contracts() {
                 رقم العقد الجديد: <span className="font-mono">{selectedRep.nextSerial}</span>
               </div>
             )}
-            <Field label="قالب العقد">
-              <select className={inputCls} value={templateId} onChange={(e) => { setTemplateId(Number(e.target.value)); setTemplateTouched(true); }} aria-label="قالب العقد">
-                <option value={0}>القالب المدمج (عقد الصيانة الورقي)</option>
-                {templatesQ.data?.templates.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.name} — {t.contractType || "كل الأنواع"}
-                    {t.isDefault ? " — افتراضي" : ""}
-                  </option>
-                ))}
-              </select>
-            </Field>
-            <Field label="عنوان العقد *">
-              <input {...FIELDS.createContract.title} className={inputCls} value={title} onChange={(e) => setTitle(e.target.value)} />
-            </Field>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label="المدينة *">
+                <input className={inputCls} value={city} onChange={(e) => setCity(e.target.value)} placeholder="مكة المكرمة" />
+              </Field>
+              <Field label="الحي">
+                <input className={inputCls} value={district} onChange={(e) => setDistrict(e.target.value)} placeholder="العزيزية" />
+              </Field>
+            </div>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label="الشارع">
+                <input className={inputCls} value={street} onChange={(e) => setStreet(e.target.value)} placeholder="شارع عبدالله خياط" />
+              </Field>
+              <Field label="السجل التجاري">
+                <input className={inputCls} value={crNumber} onChange={(e) => setCrNumber(e.target.value)} placeholder="رقم السجل التجاري للعميل" dir="ltr" />
+              </Field>
+            </div>
             <div className="grid gap-3 sm:grid-cols-2">
               <Field label="تاريخ بدء العقد (هجري)">
                 <input
@@ -809,15 +1016,15 @@ export function Contracts() {
             {docError && <ErrorBox message={docError} />}
             <div className="flex flex-wrap justify-end gap-2">
               <Btn variant="ghost" onClick={() => setCreateOpen(false)}>إلغاء</Btn>
-              <Btn variant="soft" disabled={!quotationId || !repId || !title.trim() || docBusy} onClick={() => void handleWord()}>
+              <Btn variant="soft" disabled={!quotationId || !repId || !city.trim() || docBusy} onClick={() => void handleWord()}>
                 <FileText size={15} /> عقد Word
               </Btn>
-              <Btn variant="soft" disabled={!quotationId || !repId || !title.trim() || docBusy} onClick={() => void handlePrint()}>
+              <Btn variant="soft" disabled={!quotationId || !repId || !city.trim() || docBusy} onClick={() => void handlePrint()}>
                 <Printer size={15} /> طباعة / PDF
               </Btn>
               <Btn
                 variant="gold"
-                disabled={!quotationId || !repId || !title.trim() || create.isPending}
+                disabled={!quotationId || !repId || !city.trim() || create.isPending}
                 onClick={() => create.mutate()}
               >
                 إنشاء العقد
@@ -839,11 +1046,21 @@ export function Contracts() {
 }
 
 // ================================================================ contract dates (تعديل تواريخ عقد)
-function ContractDatesEditor({ contract }: { contract: ContractRow }) {
+// يُفتح من جدول العقود داخل نافذة منبثقة (autoOpen) أو مضمّنًا بزر
+// (الوضع الافتراضي). حفظ التواريخ يعيد توليد الزيارات المجدولة.
+function ContractDatesEditor({
+  contract,
+  autoOpen,
+  onClose,
+}: {
+  contract: ContractRow;
+  autoOpen?: boolean;
+  onClose?: () => void;
+}) {
   const { token } = useSession();
   const qc = useQueryClient();
   const denied = useDenied();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(!!autoOpen);
   const [start, setStart] = useState(contract.startDateHijri ?? "");
   const [end, setEnd] = useState(contract.endDateHijri ?? "");
   const [error, setError] = useState("");
@@ -859,12 +1076,17 @@ function ContractDatesEditor({ contract }: { contract: ContractRow }) {
       void qc.invalidateQueries();
       setOpen(false);
       setError("");
+      onClose?.();
     },
     onError: (e) => {
       setError(errMsg(e));
       denied.report(e);
     },
   });
+  const close = () => {
+    setOpen(false);
+    onClose?.();
+  };
   return (
     <div className="mt-2">
       {!open ? (
@@ -907,7 +1129,7 @@ function ContractDatesEditor({ contract }: { contract: ContractRow }) {
           </p>
           {error && <ErrorBox message={error} />}
           <div className="flex justify-end gap-2">
-            <Btn variant="ghost" onClick={() => setOpen(false)}>
+            <Btn variant="ghost" onClick={close}>
               إلغاء
             </Btn>
             <Btn
@@ -928,6 +1150,9 @@ function ContractDatesEditor({ contract }: { contract: ContractRow }) {
 function ContractTemplates() {
   const { token } = useSession();
   const qc = useQueryClient();
+  // تعديل قوالب العقود (رفع / تعيين افتراضي / حذف) يتطلب صلاحية
+  // «تعديل قالب العقد»؛ العرض وقائمة القوالب متاحان للجميع.
+  const canEditTemplates = useCan("contract_template_edit");
   const templatesQ = useQuery({
     queryKey: ["templates"],
     queryFn: () => api.listTemplates({ token }),
@@ -994,6 +1219,12 @@ function ContractTemplates() {
         القالب المدمج — ضع العناصر النائبة في القالب وسيملؤها النظام تلقائيًا
         من بيانات العقد.
       </p>
+      {!canEditTemplates && (
+        <p className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-200">
+          تعديل قوالب العقود (الرفع والتعيين كافتراضي والحذف) يتطلب صلاحية
+          «تعديل قالب العقد» — القائمة أدناه للعرض فقط.
+        </p>
+      )}
       {templatesQ.isError && (
         <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-200">
           قوالب العقود غير متاحة حاليًا — قد يكون تحديث الخادم لم يكتمل بعد.
@@ -1019,21 +1250,24 @@ function ContractTemplates() {
                 {fmtDate(t.createdAt)}
               </div>
             </div>
-            <div className="flex gap-1.5">
-              {!t.isDefault && (
-                <Btn variant="soft" disabled={setDefault.isPending} onClick={() => setDefault.mutate(t.id)}>
-                  تعيين افتراضي
+            {canEditTemplates && (
+              <div className="flex gap-1.5">
+                {!t.isDefault && (
+                  <Btn variant="soft" disabled={setDefault.isPending} onClick={() => setDefault.mutate(t.id)}>
+                    تعيين افتراضي
+                  </Btn>
+                )}
+                <Btn variant="soft" onClick={() => setConfirmDel(t)} ariaLabel="حذف القالب">
+                  <Trash2 size={15} />
                 </Btn>
-              )}
-              <Btn variant="soft" onClick={() => setConfirmDel(t)} ariaLabel="حذف القالب">
-                <Trash2 size={15} />
-              </Btn>
-            </div>
+              </div>
+            )}
           </div>
         ))}
       </div>
-      <div className="space-y-3 rounded-xl border border-[var(--border)] p-4">
-        <h3 className="font-bold">رفع قالب جديد</h3>
+      {canEditTemplates && (
+        <div className="space-y-3 rounded-xl border border-[var(--border)] p-4">
+          <h3 className="font-bold">رفع قالب جديد</h3>
         <Field label="ملف القالب (.docx) *">
           <input
             type="file"
@@ -1067,7 +1301,8 @@ function ContractTemplates() {
             <Upload size={15} /> رفع القالب
           </Btn>
         </div>
-      </div>
+        </div>
+      )}
       <div className="rounded-xl bg-[var(--surface-alt)] p-3 text-xs leading-6">
         <div className="mb-1 font-bold">العناصر النائبة المدعومة في القوالب:</div>
         <div className="grid gap-x-4 sm:grid-cols-2">
