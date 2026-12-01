@@ -41,8 +41,18 @@ export const users = pgTable("mrg_users", {
 export const clients = pgTable("mrg_clients", {
   id: serial("id").primaryKey(),
   name: text("name").notNull(),
+  // نوع العميل: شركة / مؤسسة / جهة حكومية / فرد (شخص) — ملاحظة 4 (v001.003).
+  clientType: text("client_type").notNull().default("شركة"),
   phone: text("phone").notNull().default(""),
+  crNumber: text("cr_number").notNull().default(""),
   taxNumber: text("tax_number").notNull().default(""),
+  email: text("email").notNull().default(""),
+  city: text("city").notNull().default(""),
+  district: text("district").notNull().default(""),
+  street: text("street").notNull().default(""),
+  buildingNumber: text("building_number").notNull().default(""),
+  subNumber: text("sub_number").notNull().default(""),
+  postalCode: text("postal_code").notNull().default(""),
   address: text("address").notNull().default(""),
   openingBalance: doublePrecision("opening_balance").notNull().default(0),
   createdAt: ts("created_at"),
@@ -86,6 +96,8 @@ export const projects = pgTable("mrg_projects", {
   decidedAt: timestamp("decided_at"),
   createdBy: integer("created_by").notNull().default(0),
   createdAt: ts("created_at"),
+  // «عدم الإسناد»: مشروع بلا فنيين يُنشأ له عرض سعر دون معاينة — ملاحظة 3 (v001.003).
+  noAssignment: boolean("no_assignment").notNull().default(false),
 });
 
 export const assignments = pgTable("mrg_assignments", {
@@ -185,6 +197,11 @@ export const contracts = pgTable("mrg_contracts", {
   repId: integer("rep_id"),
   type: text("type").notNull().default("عقد صيانة"),
   title: text("title").notNull().default(""),
+  // عنوان العقد (ملاحظة 2) + السجل التجاري للعميل — v001.003.
+  city: text("city").notNull().default(""),
+  district: text("district").notNull().default(""),
+  street: text("street").notNull().default(""),
+  crNumber: text("cr_number").notNull().default(""),
   status: text("status").notNull().default("prepared"),
   autoCreated: boolean("auto_created").notNull().default(false),
   // تواريخ العقد بالهجري "DD/MM/YYYY" بأرقام غربية — تحدد الزيارات الشهرية.
@@ -209,6 +226,46 @@ export const visits = pgTable("mrg_visits", {
   quotationId: integer("quotation_id"),
   notifiedSecretariatAt: timestamp("notified_secretariat_at"),
   notifiedPmAt: timestamp("notified_pm_at"),
+  createdAt: ts("created_at"),
+});
+
+// استبيان الزيارة الميدانية (ملاحظة 8 — v001.003): يعبّئه الفني بعد اعتماد
+// مهمة الزيارة؛ 19 بندًا (حريق/سلامة) مع خيار تركيب/صيانة/سليم/ملاحظة،
+// ثم تراجعه إدارة المشاريع. لا حذف للاستبيانات (حماية الحذف).
+export const visitSurveys = pgTable("mrg_visit_surveys", {
+  id: serial("id").primaryKey(),
+  visitId: integer("visit_id").notNull().unique(),
+  contractId: integer("contract_id").notNull(),
+  technicianId: integer("technician_id").notNull(),
+  status: text("status").notNull().default("submitted"),
+  submittedAt: ts("submitted_at"),
+  reviewedAt: timestamp("reviewed_at"),
+  reviewedBy: integer("reviewed_by"),
+  reviewNote: text("review_note").notNull().default(""),
+  createdAt: ts("created_at"),
+});
+
+export const visitSurveyItems = pgTable("mrg_visit_survey_items", {
+  id: serial("id").primaryKey(),
+  surveyId: integer("survey_id").notNull(),
+  itemKey: text("item_key").notNull(),
+  itemLabel: text("item_label").notNull(),
+  itemGroup: text("item_group").notNull(),
+  sortOrder: integer("sort_order").notNull(),
+  choice: text("choice").notNull(),
+  note: text("note").notNull().default(""),
+  createdAt: ts("created_at"),
+});
+
+export const visitSurveyMedia = pgTable("mrg_visit_survey_media", {
+  id: serial("id").primaryKey(),
+  surveyId: integer("survey_id").notNull(),
+  blobKey: text("blob_key").notNull(),
+  kind: text("kind").notNull(),
+  fileName: text("file_name").notNull().default(""),
+  mimeType: text("mime_type").notNull().default(""),
+  uploadedBy: integer("uploaded_by").notNull().default(0),
+  uploadedByName: text("uploaded_by_name").notNull().default(""),
   createdAt: ts("created_at"),
 });
 
