@@ -23,8 +23,17 @@ CREATE TABLE IF NOT EXISTS mrg_users (
 CREATE TABLE IF NOT EXISTS mrg_clients (
   id SERIAL PRIMARY KEY,
   name TEXT NOT NULL,
+  client_type TEXT NOT NULL DEFAULT 'شركة',
   phone TEXT NOT NULL DEFAULT '',
+  cr_number TEXT NOT NULL DEFAULT '',
   tax_number TEXT NOT NULL DEFAULT '',
+  email TEXT NOT NULL DEFAULT '',
+  city TEXT NOT NULL DEFAULT '',
+  district TEXT NOT NULL DEFAULT '',
+  street TEXT NOT NULL DEFAULT '',
+  building_number TEXT NOT NULL DEFAULT '',
+  sub_number TEXT NOT NULL DEFAULT '',
+  postal_code TEXT NOT NULL DEFAULT '',
   address TEXT NOT NULL DEFAULT '',
   opening_balance DOUBLE PRECISION NOT NULL DEFAULT 0,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -43,6 +52,7 @@ CREATE TABLE IF NOT EXISTS mrg_projects (
   decided_by_name TEXT NOT NULL DEFAULT '',
   decided_at TIMESTAMPTZ,
   created_by INTEGER NOT NULL DEFAULT 0,
+  no_assignment BOOLEAN NOT NULL DEFAULT FALSE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
@@ -139,6 +149,10 @@ CREATE TABLE IF NOT EXISTS mrg_contracts (
   rep_id INTEGER,
   type TEXT NOT NULL DEFAULT 'عقد صيانة',
   title TEXT NOT NULL DEFAULT '',
+  city TEXT NOT NULL DEFAULT '',
+  district TEXT NOT NULL DEFAULT '',
+  street TEXT NOT NULL DEFAULT '',
+  cr_number TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'prepared',
   auto_created BOOLEAN NOT NULL DEFAULT FALSE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -309,6 +323,22 @@ CREATE TABLE IF NOT EXISTS mrg_contract_templates (
 ALTER TABLE mrg_contracts ADD COLUMN IF NOT EXISTS start_date_hijri TEXT NOT NULL DEFAULT '';
 ALTER TABLE mrg_contracts ADD COLUMN IF NOT EXISTS end_date_hijri TEXT NOT NULL DEFAULT '';
 
+-- v001.003 (ملاحظات التعديلات 2/3/4): أعمدة جديدة لقواعد موجودة — idempotent.
+ALTER TABLE mrg_clients ADD COLUMN IF NOT EXISTS client_type TEXT NOT NULL DEFAULT 'شركة';
+ALTER TABLE mrg_clients ADD COLUMN IF NOT EXISTS cr_number TEXT NOT NULL DEFAULT '';
+ALTER TABLE mrg_clients ADD COLUMN IF NOT EXISTS email TEXT NOT NULL DEFAULT '';
+ALTER TABLE mrg_clients ADD COLUMN IF NOT EXISTS city TEXT NOT NULL DEFAULT '';
+ALTER TABLE mrg_clients ADD COLUMN IF NOT EXISTS district TEXT NOT NULL DEFAULT '';
+ALTER TABLE mrg_clients ADD COLUMN IF NOT EXISTS street TEXT NOT NULL DEFAULT '';
+ALTER TABLE mrg_clients ADD COLUMN IF NOT EXISTS building_number TEXT NOT NULL DEFAULT '';
+ALTER TABLE mrg_clients ADD COLUMN IF NOT EXISTS sub_number TEXT NOT NULL DEFAULT '';
+ALTER TABLE mrg_clients ADD COLUMN IF NOT EXISTS postal_code TEXT NOT NULL DEFAULT '';
+ALTER TABLE mrg_contracts ADD COLUMN IF NOT EXISTS city TEXT NOT NULL DEFAULT '';
+ALTER TABLE mrg_contracts ADD COLUMN IF NOT EXISTS district TEXT NOT NULL DEFAULT '';
+ALTER TABLE mrg_contracts ADD COLUMN IF NOT EXISTS street TEXT NOT NULL DEFAULT '';
+ALTER TABLE mrg_contracts ADD COLUMN IF NOT EXISTS cr_number TEXT NOT NULL DEFAULT '';
+ALTER TABLE mrg_projects ADD COLUMN IF NOT EXISTS no_assignment BOOLEAN NOT NULL DEFAULT FALSE;
+
 -- الزيارات الشهرية: زيارة مجدولة لكل عقد (scheduled → notified_secretariat
 -- → notified_pm → assigned → accepted → done، مع rejected عند رفض الفني)
 CREATE TABLE IF NOT EXISTS mrg_visits (
@@ -328,3 +358,46 @@ CREATE TABLE IF NOT EXISTS mrg_visits (
 );
 CREATE INDEX IF NOT EXISTS idx_mrg_visits_contract ON mrg_visits (contract_id);
 CREATE INDEX IF NOT EXISTS idx_mrg_visits_due ON mrg_visits (scheduled_date_gregorian);
+
+-- استبيان الزيارة الميدانية (ملاحظة 8 — v001.003): 19 بندًا يعبّئها الفني
+-- بعد اعتماد مهمة الزيارة، وتراجعها إدارة المشاريع. لا حذف للاستبيانات.
+CREATE TABLE IF NOT EXISTS mrg_visit_surveys (
+  id SERIAL PRIMARY KEY,
+  visit_id INTEGER NOT NULL UNIQUE,
+  contract_id INTEGER NOT NULL,
+  technician_id INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'submitted',
+  submitted_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  reviewed_at TIMESTAMPTZ,
+  reviewed_by INTEGER,
+  review_note TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_mrg_visit_surveys_visit ON mrg_visit_surveys (visit_id);
+CREATE INDEX IF NOT EXISTS idx_mrg_visit_surveys_contract ON mrg_visit_surveys (contract_id);
+
+CREATE TABLE IF NOT EXISTS mrg_visit_survey_items (
+  id SERIAL PRIMARY KEY,
+  survey_id INTEGER NOT NULL,
+  item_key TEXT NOT NULL,
+  item_label TEXT NOT NULL,
+  item_group TEXT NOT NULL,
+  sort_order INTEGER NOT NULL,
+  choice TEXT NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_mrg_visit_survey_items_survey ON mrg_visit_survey_items (survey_id);
+
+CREATE TABLE IF NOT EXISTS mrg_visit_survey_media (
+  id SERIAL PRIMARY KEY,
+  survey_id INTEGER NOT NULL,
+  blob_key TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  file_name TEXT NOT NULL DEFAULT '',
+  mime_type TEXT NOT NULL DEFAULT '',
+  uploaded_by INTEGER NOT NULL DEFAULT 0,
+  uploaded_by_name TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_mrg_visit_survey_media_survey ON mrg_visit_survey_media (survey_id);
