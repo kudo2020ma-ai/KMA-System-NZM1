@@ -32,6 +32,7 @@ import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import { api } from "./api";
 import {
+APP_VERSION,
 DeniedCtx,
 PERMISSION_DENIED_BADGE,
 PERMISSION_LABELS,
@@ -373,6 +374,7 @@ function Shell({
           >
             <LogOut size={17} /> تسجيل الخروج
           </button>
+          <div className="mt-3 px-1 text-[11px] text-slate-400">الإصدار {APP_VERSION}</div>
         </div>
       </aside>
 
@@ -407,6 +409,7 @@ function Shell({
               >
                 <LogOut size={17} /> تسجيل الخروج
               </button>
+              <div className="mt-3 text-[11px] text-slate-400">الإصدار {APP_VERSION}</div>
             </div>
           </aside>
         </div>
@@ -464,7 +467,7 @@ function Shell({
         )}
         <main className="w-full p-4 sm:p-6">
           {screen === "dashboard" && <Dashboard go={go} />}
-          {screen === "projects" && <Projects />}
+          {screen === "projects" && <Projects go={go} />}
           {screen === "clients" && <Clients />}
           {screen === "reps" && <Reps />}
           {screen === "my_tasks" && <MyTasks />}

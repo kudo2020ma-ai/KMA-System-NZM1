@@ -5,6 +5,9 @@ import { api } from "./api";
 export type SessionUser = ApiResponse<typeof api, "me">["user"];
 export type Session = { token: string; user: SessionUser };
 
+// إصدار النظام — يُعرض في الشريط الجانبي، ويُحدَّث مع كل تعديل على النظام.
+export const APP_VERSION = "001.003";
+
 export type ScreenKey =
   | "dashboard"
   | "projects"
@@ -38,7 +41,9 @@ export const PERMISSION_LABELS: Record<string, string> = {
   disbursement: "صرف المواد",
   returns: "مرتجع المواد",
   contracts: "العقود",
+  contract_template_edit: "تعديل قالب العقد",
   visits: "الزيارات الشهرية",
+  visit_survey: "استبيان الزيارة",
   finance_approval: "الاعتماد المالي والمديونيات",
   accounts: "إدارة الحسابات",
   reports: "التقارير",

@@ -30,10 +30,16 @@ export type ContractDocData = {
   title: string;
   clientName: string;
   clientTaxNumber?: string;
+  clientCrNumber?: string;
+  clientPhone?: string;
+  clientCity?: string;
+  clientDistrict?: string;
+  clientStreet?: string;
   clientAddress?: string;
   projectSerial?: string;
   durationMonths?: number | null;
   hijriDate?: string;
+  endDateHijri?: string;
 };
 
 export type ContractTemplateRow = {
@@ -50,6 +56,7 @@ export const CONTRACT_TYPES = [
   "عقود كاميرات",
   "عقود نظافة (مشهد)",
   "عقود مكافحة حشرات",
+  "عقود أخرى",
 ] as const;
 
 export const COMPANY_NAME = "شركة بصمة المشاعر المتطورة";
@@ -70,7 +77,13 @@ const PLACEHOLDER_LABELS: Record<string, string> = {
   rep_letter: "حرف المندوب",
   project_serial: "رقم المشروع",
   quotation_serial: "رقم عرض السعر",
-  client_tax_number: "السجل التجاري للعميل",
+  client_tax_number: "الرقم الضريبي للعميل",
+  client_cr_number: "السجل التجاري للعميل",
+  client_phone: "جوال العميل",
+  client_city: "مدينة العميل",
+  client_district: "حي العميل",
+  client_street: "شارع العميل",
+  contract_end_date_hijri: "تاريخ انتهاء العقد هجريًا",
   client_address: "عنوان العميل",
   company_name: "اسم الشركة",
   company_phone: "هاتف الشركة",
@@ -90,10 +103,16 @@ export function buildContractDocData(input: {
   title: string;
   clientName: string;
   clientTaxNumber?: string;
+  clientCrNumber?: string;
+  clientPhone?: string;
+  clientCity?: string;
+  clientDistrict?: string;
+  clientStreet?: string;
   clientAddress?: string;
   projectSerial?: string;
   durationMonths?: number | null;
   hijriDate?: string;
+  endDateHijri?: string;
 }): ContractDocData {
   return {
     serial: input.serial,
@@ -101,6 +120,11 @@ export function buildContractDocData(input: {
     title: input.title,
     clientName: input.clientName,
     clientTaxNumber: input.clientTaxNumber,
+    clientCrNumber: input.clientCrNumber,
+    clientPhone: input.clientPhone,
+    clientCity: input.clientCity,
+    clientDistrict: input.clientDistrict,
+    clientStreet: input.clientStreet,
     clientAddress: input.clientAddress,
     projectSerial: input.projectSerial,
     durationMonths: input.durationMonths ?? null,
@@ -111,6 +135,7 @@ export function buildContractDocData(input: {
         month: "numeric",
         year: "numeric",
       }),
+    endDateHijri: input.endDateHijri,
   };
 }
 
@@ -132,6 +157,12 @@ export function buildTemplateData(
     project_serial: data.projectSerial ?? "",
     quotation_serial: extra?.quotationSerial ?? "",
     client_tax_number: data.clientTaxNumber ?? "",
+    client_cr_number: data.clientCrNumber ?? "",
+    client_phone: data.clientPhone ?? "",
+    client_city: data.clientCity ?? "",
+    client_district: data.clientDistrict ?? "",
+    client_street: data.clientStreet ?? "",
+    contract_end_date_hijri: data.endDateHijri ?? "",
     client_address: data.clientAddress ?? "",
     company_name: COMPANY_NAME,
     company_phone: COMPANY_PHONE,
@@ -297,13 +328,16 @@ export async function buildContractDocx(
   const subject = contractSubject(data);
   const duration =
     data.durationMonths != null ? String(data.durationMonths) : "____";
-  const tax = data.clientTaxNumber
-    ? ` — سجل رقم (${data.clientTaxNumber})`
+  // «سجل رقم» هو السجل التجاري للعميل؛ الرقم الضريبي احتياط عند غيابه.
+  const crNumber = data.clientCrNumber ?? data.clientTaxNumber;
+  const tax = crNumber
+    ? ` — سجل رقم (${crNumber})`
     : " — سجل رقم (________)";
   const address = data.clientAddress
     ? `العنوان: ${data.clientAddress}`
     : "العنوان: مكة المكرمة — ____________________";
   const hijri = data.hijriDate ?? "";
+  const endHijri = data.endDateHijri ?? "____/____/____";
 
   const header = headerImage
     ? new Header({
@@ -456,7 +490,7 @@ export async function buildContractDocx(
             { after: 200 },
           ),
           p(
-            `بند (٢): فترة سريان العقد لمدة (${duration}) شهر اعتبارا من ${hijri} وحتى ____/____/____هـ والإخلال بأحد البنود يعتبر العقد لاغي.`,
+            `بند (٢): فترة سريان العقد لمدة (${duration}) شهر اعتبارا من ${hijri} وحتى ${endHijri}هـ والإخلال بأحد البنود يعتبر العقد لاغي.`,
             { bold: true, after: 200 },
           ),
           p(
@@ -504,13 +538,15 @@ export function ContractPrintDoc({
   const subject = contractSubject(data);
   const duration =
     data.durationMonths != null ? String(data.durationMonths) : "____";
-  const tax = data.clientTaxNumber
-    ? ` — سجل رقم (${data.clientTaxNumber})`
+  const crNumber = data.clientCrNumber ?? data.clientTaxNumber;
+  const tax = crNumber
+    ? ` — سجل رقم (${crNumber})`
     : " — سجل رقم (________)";
   const address = data.clientAddress
     ? `العنوان: ${data.clientAddress}`
     : "العنوان: مكة المكرمة — ____________________";
   const hijri = data.hijriDate ?? "";
+  const endHijri = data.endDateHijri ?? "____/____/____";
   const body: React.CSSProperties = {
     fontFamily: "'IBM Plex Sans Arabic', sans-serif",
     fontSize: 15,
@@ -593,7 +629,7 @@ export function ContractPrintDoc({
       </p>
       <p style={{ fontWeight: 700 }}>
         بند (٢): فترة سريان العقد لمدة ({duration}) شهر اعتبارا من {hijri}{" "}
-        وحتى ____/____/____هـ والإخلال بأحد البنود يعتبر العقد لاغي.
+        وحتى {endHijri}هـ والإخلال بأحد البنود يعتبر العقد لاغي.
       </p>
       <p style={{ fontWeight: 700 }}>
         بند (٣): حرر هذا العقد من نسختين أصليتين واستلم كل طرف نسخة أصلية بعد
