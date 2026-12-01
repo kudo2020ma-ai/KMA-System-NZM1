@@ -97,7 +97,8 @@ __export(exports_actions, {
   ALL_PERMISSIONS: () => ALL_PERMISSIONS,
   Actions: () => Actions,
   DEFAULT_ACCOUNTS: () => DEFAULT_ACCOUNTS,
-  ROLE_DEFAULT_PERMISSIONS: () => ROLE_DEFAULT_PERMISSIONS
+  ROLE_DEFAULT_PERMISSIONS: () => ROLE_DEFAULT_PERMISSIONS,
+  VISIT_SURVEY_ITEMS: () => VISIT_SURVEY_ITEMS
 });
 module.exports = __toCommonJS(exports_actions);
 var import_node_crypto = require("node:crypto");
@@ -122,8 +123,17 @@ var users = import_pg_core.pgTable("mrg_users", {
 var clients = import_pg_core.pgTable("mrg_clients", {
   id: import_pg_core.serial("id").primaryKey(),
   name: import_pg_core.text("name").notNull(),
+  clientType: import_pg_core.text("client_type").notNull().default("شركة"),
   phone: import_pg_core.text("phone").notNull().default(""),
+  crNumber: import_pg_core.text("cr_number").notNull().default(""),
   taxNumber: import_pg_core.text("tax_number").notNull().default(""),
+  email: import_pg_core.text("email").notNull().default(""),
+  city: import_pg_core.text("city").notNull().default(""),
+  district: import_pg_core.text("district").notNull().default(""),
+  street: import_pg_core.text("street").notNull().default(""),
+  buildingNumber: import_pg_core.text("building_number").notNull().default(""),
+  subNumber: import_pg_core.text("sub_number").notNull().default(""),
+  postalCode: import_pg_core.text("postal_code").notNull().default(""),
   address: import_pg_core.text("address").notNull().default(""),
   openingBalance: import_pg_core.doublePrecision("opening_balance").notNull().default(0),
   createdAt: ts("created_at")
@@ -161,7 +171,8 @@ var projects = import_pg_core.pgTable("mrg_projects", {
   decidedByName: import_pg_core.text("decided_by_name").notNull().default(""),
   decidedAt: import_pg_core.timestamp("decided_at"),
   createdBy: import_pg_core.integer("created_by").notNull().default(0),
-  createdAt: ts("created_at")
+  createdAt: ts("created_at"),
+  noAssignment: import_pg_core.boolean("no_assignment").notNull().default(false)
 });
 var assignments = import_pg_core.pgTable("mrg_assignments", {
   id: import_pg_core.serial("id").primaryKey(),
@@ -249,6 +260,10 @@ var contracts = import_pg_core.pgTable("mrg_contracts", {
   repId: import_pg_core.integer("rep_id"),
   type: import_pg_core.text("type").notNull().default("عقد صيانة"),
   title: import_pg_core.text("title").notNull().default(""),
+  city: import_pg_core.text("city").notNull().default(""),
+  district: import_pg_core.text("district").notNull().default(""),
+  street: import_pg_core.text("street").notNull().default(""),
+  crNumber: import_pg_core.text("cr_number").notNull().default(""),
   status: import_pg_core.text("status").notNull().default("prepared"),
   autoCreated: import_pg_core.boolean("auto_created").notNull().default(false),
   startDateHijri: import_pg_core.text("start_date_hijri").notNull().default(""),
@@ -268,6 +283,40 @@ var visits = import_pg_core.pgTable("mrg_visits", {
   quotationId: import_pg_core.integer("quotation_id"),
   notifiedSecretariatAt: import_pg_core.timestamp("notified_secretariat_at"),
   notifiedPmAt: import_pg_core.timestamp("notified_pm_at"),
+  createdAt: ts("created_at")
+});
+var visitSurveys = import_pg_core.pgTable("mrg_visit_surveys", {
+  id: import_pg_core.serial("id").primaryKey(),
+  visitId: import_pg_core.integer("visit_id").notNull().unique(),
+  contractId: import_pg_core.integer("contract_id").notNull(),
+  technicianId: import_pg_core.integer("technician_id").notNull(),
+  status: import_pg_core.text("status").notNull().default("submitted"),
+  submittedAt: ts("submitted_at"),
+  reviewedAt: import_pg_core.timestamp("reviewed_at"),
+  reviewedBy: import_pg_core.integer("reviewed_by"),
+  reviewNote: import_pg_core.text("review_note").notNull().default(""),
+  createdAt: ts("created_at")
+});
+var visitSurveyItems = import_pg_core.pgTable("mrg_visit_survey_items", {
+  id: import_pg_core.serial("id").primaryKey(),
+  surveyId: import_pg_core.integer("survey_id").notNull(),
+  itemKey: import_pg_core.text("item_key").notNull(),
+  itemLabel: import_pg_core.text("item_label").notNull(),
+  itemGroup: import_pg_core.text("item_group").notNull(),
+  sortOrder: import_pg_core.integer("sort_order").notNull(),
+  choice: import_pg_core.text("choice").notNull(),
+  note: import_pg_core.text("note").notNull().default(""),
+  createdAt: ts("created_at")
+});
+var visitSurveyMedia = import_pg_core.pgTable("mrg_visit_survey_media", {
+  id: import_pg_core.serial("id").primaryKey(),
+  surveyId: import_pg_core.integer("survey_id").notNull(),
+  blobKey: import_pg_core.text("blob_key").notNull(),
+  kind: import_pg_core.text("kind").notNull(),
+  fileName: import_pg_core.text("file_name").notNull().default(""),
+  mimeType: import_pg_core.text("mime_type").notNull().default(""),
+  uploadedBy: import_pg_core.integer("uploaded_by").notNull().default(0),
+  uploadedByName: import_pg_core.text("uploaded_by_name").notNull().default(""),
   createdAt: ts("created_at")
 });
 var payments = import_pg_core.pgTable("mrg_payments", {
@@ -606,7 +655,9 @@ var ALL_PERMISSIONS = [
   "disbursement",
   "returns",
   "contracts",
+  "contract_template_edit",
   "visits",
+  "visit_survey",
   "finance_approval",
   "accounts",
   "reports",
@@ -642,7 +693,8 @@ var ROLE_DEFAULT_PERMISSIONS = {
     "reports",
     "notifications",
     "items",
-    "visits"
+    "visits",
+    "visit_survey"
   ],
   projects_manager: [
     "dashboard",
@@ -653,7 +705,8 @@ var ROLE_DEFAULT_PERMISSIONS = {
     "quotations",
     "notifications",
     "items",
-    "visits"
+    "visits",
+    "visit_survey"
   ],
   accounts: [
     "dashboard",
@@ -669,7 +722,7 @@ var ROLE_DEFAULT_PERMISSIONS = {
     "users"
   ],
   storekeeper: ["disbursement", "returns", "notifications", "items"],
-  technician: ["my_tasks", "notifications", "visits"],
+  technician: ["my_tasks", "notifications", "visits", "visit_survey"],
   hr: ["hr", "notifications"],
   secretariat: ["contracts", "notifications", "visits"]
 };
@@ -745,6 +798,10 @@ async function ensureSeed(ctx, db) {
   await ensureSeedRep(db);
   await ensureTemplatesSchema(db);
   await ensureVisitsSchema(db);
+  await ensureVisitSurveySchema(db);
+  await ensureClientsSchema(db);
+  await ensureContractsSchema(db);
+  await ensureProjectsSchema(db);
 }
 async function enforceAdminIntegrity(db) {
   const rows = await db.select().from(users).where(import_drizzle_orm.eq(users.username, "1"));
@@ -872,6 +929,109 @@ async function ensureVisitsSchema(db) {
     CREATE INDEX IF NOT EXISTS idx_mrg_visits_contract ON mrg_visits (contract_id)`);
   await db.execute(import_drizzle_orm.sql`
     CREATE INDEX IF NOT EXISTS idx_mrg_visits_due ON mrg_visits (scheduled_date_gregorian)`);
+}
+var VISIT_SURVEY_ITEMS = [
+  { key: "fire_boxes", label: "صناديق الحريق مع التمديد", group: "fire", order: 1 },
+  { key: "auto_sprinkler", label: "الرش الآلي مع التمديد", group: "fire", order: 2 },
+  { key: "dry_network", label: "الشبكة الجافة مع التمديد", group: "fire", order: 3 },
+  { key: "wet_network", label: "الشبكة الرطبة مع التمديد", group: "fire", order: 4 },
+  { key: "kitchen_suppression", label: "نظام إطفاء خاص بالمطابخ رش آلي", group: "fire", order: 5 },
+  { key: "electrical_rooms", label: "نظام إطفاء خاص بغرف الكهرباء أتوماتيك", group: "fire", order: 6 },
+  { key: "jockey_pump", label: "مضخة جوكي + ديزل + كهرباء", group: "fire", order: 7 },
+  { key: "lightning_rod", label: "مانع الصواعق", group: "fire", order: 8 },
+  { key: "gas_leak", label: "مانع شرب الغاز", group: "fire", order: 9 },
+  { key: "early_warning", label: "نظام الإنذار المبكر بكامل المبنى", group: "safety", order: 10 },
+  { key: "emergency_lights", label: "كشافات طوارئ", group: "safety", order: 11 },
+  { key: "generator", label: "مولد كهربائي", group: "safety", order: 12 },
+  { key: "pressure_points", label: "مواضع ضغط", group: "safety", order: 13 },
+  { key: "suction_points", label: "مواضع شفط", group: "safety", order: 14 },
+  { key: "emergency_doors", label: "أبواب طوارئ مطابقة للمواصفات", group: "safety", order: 15 },
+  { key: "alarm_exits", label: "مخارج إنذار", group: "safety", order: 16 },
+  { key: "fire_exits", label: "مخارج الحريق", group: "safety", order: 17 },
+  { key: "emergency_stairs", label: "سلم الطوارئ", group: "safety", order: 18 },
+  { key: "fire_extinguishers", label: "طفايات حريق (فحص كل ستة أشهر)", group: "safety", order: 19 }
+];
+var visitSurveyChoiceEnum = import_zod.z.enum(["installation", "maintenance", "ok", "note"]);
+async function ensureVisitSurveySchema(db) {
+  await db.execute(import_drizzle_orm.sql`
+    CREATE TABLE IF NOT EXISTS mrg_visit_surveys (
+      id SERIAL PRIMARY KEY,
+      visit_id INTEGER NOT NULL UNIQUE,
+      contract_id INTEGER NOT NULL,
+      technician_id INTEGER NOT NULL,
+      status TEXT NOT NULL DEFAULT 'submitted',
+      submitted_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      reviewed_at TIMESTAMPTZ,
+      reviewed_by INTEGER,
+      review_note TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )`);
+  await db.execute(import_drizzle_orm.sql`
+    CREATE TABLE IF NOT EXISTS mrg_visit_survey_items (
+      id SERIAL PRIMARY KEY,
+      survey_id INTEGER NOT NULL,
+      item_key TEXT NOT NULL,
+      item_label TEXT NOT NULL,
+      item_group TEXT NOT NULL,
+      sort_order INTEGER NOT NULL,
+      choice TEXT NOT NULL,
+      note TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )`);
+  await db.execute(import_drizzle_orm.sql`
+    CREATE TABLE IF NOT EXISTS mrg_visit_survey_media (
+      id SERIAL PRIMARY KEY,
+      survey_id INTEGER NOT NULL,
+      blob_key TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      file_name TEXT NOT NULL DEFAULT '',
+      mime_type TEXT NOT NULL DEFAULT '',
+      uploaded_by INTEGER NOT NULL DEFAULT 0,
+      uploaded_by_name TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )`);
+  await db.execute(import_drizzle_orm.sql`
+    CREATE INDEX IF NOT EXISTS idx_mrg_visit_surveys_visit ON mrg_visit_surveys (visit_id)`);
+  await db.execute(import_drizzle_orm.sql`
+    CREATE INDEX IF NOT EXISTS idx_mrg_visit_surveys_contract ON mrg_visit_surveys (contract_id)`);
+  await db.execute(import_drizzle_orm.sql`
+    CREATE INDEX IF NOT EXISTS idx_mrg_visit_survey_items_survey ON mrg_visit_survey_items (survey_id)`);
+  await db.execute(import_drizzle_orm.sql`
+    CREATE INDEX IF NOT EXISTS idx_mrg_visit_survey_media_survey ON mrg_visit_survey_media (survey_id)`);
+}
+async function ensureClientsSchema(db) {
+  await db.execute(import_drizzle_orm.sql`
+    ALTER TABLE mrg_clients ADD COLUMN IF NOT EXISTS client_type TEXT NOT NULL DEFAULT 'شركة'`);
+  await db.execute(import_drizzle_orm.sql`
+    ALTER TABLE mrg_clients ADD COLUMN IF NOT EXISTS cr_number TEXT NOT NULL DEFAULT ''`);
+  await db.execute(import_drizzle_orm.sql`
+    ALTER TABLE mrg_clients ADD COLUMN IF NOT EXISTS email TEXT NOT NULL DEFAULT ''`);
+  await db.execute(import_drizzle_orm.sql`
+    ALTER TABLE mrg_clients ADD COLUMN IF NOT EXISTS city TEXT NOT NULL DEFAULT ''`);
+  await db.execute(import_drizzle_orm.sql`
+    ALTER TABLE mrg_clients ADD COLUMN IF NOT EXISTS district TEXT NOT NULL DEFAULT ''`);
+  await db.execute(import_drizzle_orm.sql`
+    ALTER TABLE mrg_clients ADD COLUMN IF NOT EXISTS street TEXT NOT NULL DEFAULT ''`);
+  await db.execute(import_drizzle_orm.sql`
+    ALTER TABLE mrg_clients ADD COLUMN IF NOT EXISTS building_number TEXT NOT NULL DEFAULT ''`);
+  await db.execute(import_drizzle_orm.sql`
+    ALTER TABLE mrg_clients ADD COLUMN IF NOT EXISTS sub_number TEXT NOT NULL DEFAULT ''`);
+  await db.execute(import_drizzle_orm.sql`
+    ALTER TABLE mrg_clients ADD COLUMN IF NOT EXISTS postal_code TEXT NOT NULL DEFAULT ''`);
+}
+async function ensureContractsSchema(db) {
+  await db.execute(import_drizzle_orm.sql`
+    ALTER TABLE mrg_contracts ADD COLUMN IF NOT EXISTS city TEXT NOT NULL DEFAULT ''`);
+  await db.execute(import_drizzle_orm.sql`
+    ALTER TABLE mrg_contracts ADD COLUMN IF NOT EXISTS district TEXT NOT NULL DEFAULT ''`);
+  await db.execute(import_drizzle_orm.sql`
+    ALTER TABLE mrg_contracts ADD COLUMN IF NOT EXISTS street TEXT NOT NULL DEFAULT ''`);
+  await db.execute(import_drizzle_orm.sql`
+    ALTER TABLE mrg_contracts ADD COLUMN IF NOT EXISTS cr_number TEXT NOT NULL DEFAULT ''`);
+}
+async function ensureProjectsSchema(db) {
+  await db.execute(import_drizzle_orm.sql`
+    ALTER TABLE mrg_projects ADD COLUMN IF NOT EXISTS no_assignment BOOLEAN NOT NULL DEFAULT FALSE`);
 }
 async function generateVisitsForContract(db, contractId) {
   const rows = await db.select().from(contracts).where(import_drizzle_orm.eq(contracts.id, contractId));
@@ -1010,6 +1170,21 @@ function todayStrServer() {
   const day = String(d.getDate()).padStart(2, "0");
   return `${d.getFullYear()}-${m}-${day}`;
 }
+function mapContractStatus(status) {
+  switch (status) {
+    case "prepared":
+      return "لم يبدأ";
+    case "signed":
+      return "ساري";
+    case "cancelled":
+      return "ملغي";
+    default:
+      return status;
+  }
+}
+function composeAddress(parts) {
+  return parts.filter((p) => p && p.trim().length > 0).join("، ");
+}
 async function postJournal(db, opts) {
   const accountRows = await db.select().from(accounts);
   const nameByCode = new Map(accountRows.map((a) => [a.code, a.name]));
@@ -1105,7 +1280,7 @@ var Actions = {
       fullName: import_zod.z.string().trim().min(1).max(120),
       role: roleEnum,
       phone: import_zod.z.string().max(30).default(""),
-      permissions: import_zod.z.array(permEnum).max(20)
+      permissions: import_zod.z.array(permEnum).max(21)
     }),
     response: import_zod.z.object({ id: import_zod.z.number() }),
     async handler(ctx, args) {
@@ -1153,7 +1328,7 @@ var Actions = {
       fullName: import_zod.z.string().trim().min(1).max(120),
       role: roleEnum,
       phone: import_zod.z.string().max(30).default(""),
-      permissions: import_zod.z.array(permEnum).max(20),
+      permissions: import_zod.z.array(permEnum).max(21),
       active: import_zod.z.boolean(),
       password: import_zod.z.string().max(200).optional()
     }),
@@ -1384,11 +1559,22 @@ var Actions = {
     response: import_zod.z.object({
       clients: import_zod.z.array(import_zod.z.object({
         id: import_zod.z.number(),
+        code: import_zod.z.string(),
         name: import_zod.z.string(),
+        clientType: import_zod.z.string(),
         phone: import_zod.z.string(),
+        crNumber: import_zod.z.string(),
         taxNumber: import_zod.z.string(),
+        email: import_zod.z.string(),
+        city: import_zod.z.string(),
+        district: import_zod.z.string(),
+        street: import_zod.z.string(),
+        buildingNumber: import_zod.z.string(),
+        subNumber: import_zod.z.string(),
+        postalCode: import_zod.z.string(),
         address: import_zod.z.string(),
         openingBalance: import_zod.z.number(),
+        contractsCount: import_zod.z.number(),
         createdAt: import_zod.z.string()
       }))
     }),
@@ -1396,15 +1582,39 @@ var Actions = {
       const db = ctx.db;
       const caller = await getAuth(ctx, args.token);
       requireAnyPerm(caller, ["projects", "clients", "reports", "finance_approval", "accounts", "quotations"]);
+      await ensureClientsSchema(db);
       const rows = await db.select().from(clients).orderBy(import_drizzle_orm.asc(clients.name));
+      const contractRows = await db.select().from(contracts);
+      const projectRows = await db.select().from(projects);
+      const quoteRows = await db.select().from(quotations);
+      const projectById = new Map(projectRows.map((p) => [p.id, p]));
+      const quoteById = new Map(quoteRows.map((q) => [q.id, q]));
+      const contractsByClient = new Map;
+      for (const c of contractRows) {
+        const project = (c.projectId ? projectById.get(c.projectId) : undefined) ?? (c.quotationId ? projectById.get(quoteById.get(c.quotationId)?.projectId ?? -1) : undefined);
+        if (project) {
+          contractsByClient.set(project.clientId, (contractsByClient.get(project.clientId) ?? 0) + 1);
+        }
+      }
       return {
         clients: rows.map((c) => ({
           id: c.id,
+          code: `CL-${String(c.id).padStart(4, "0")}`,
           name: c.name,
+          clientType: c.clientType,
           phone: c.phone,
+          crNumber: c.crNumber,
           taxNumber: c.taxNumber,
+          email: c.email,
+          city: c.city,
+          district: c.district,
+          street: c.street,
+          buildingNumber: c.buildingNumber,
+          subNumber: c.subNumber,
+          postalCode: c.postalCode,
           address: c.address,
           openingBalance: c.openingBalance,
+          contractsCount: contractsByClient.get(c.id) ?? 0,
           createdAt: c.createdAt.toISOString()
         }))
       };
@@ -1415,22 +1625,38 @@ var Actions = {
     request: import_zod.z.object({
       token: tokenField,
       name: import_zod.z.string().trim().min(1).max(160),
+      clientType: import_zod.z.enum(["شركة", "مؤسسة", "جهة حكومية", "فرد (شخص)"]).default("شركة"),
       phone: import_zod.z.string().max(30).default(""),
+      crNumber: import_zod.z.string().max(40).default(""),
       taxNumber: import_zod.z.string().max(40).default(""),
-      address: import_zod.z.string().max(300).default(""),
-      openingBalance: import_zod.z.number().default(0)
+      email: import_zod.z.string().max(120).default(""),
+      city: import_zod.z.string().max(80).default(""),
+      district: import_zod.z.string().max(80).default(""),
+      street: import_zod.z.string().max(120).default(""),
+      buildingNumber: import_zod.z.string().max(20).default(""),
+      subNumber: import_zod.z.string().max(20).default(""),
+      postalCode: import_zod.z.string().max(20).default("")
     }),
     response: import_zod.z.object({ id: import_zod.z.number() }),
     async handler(ctx, args) {
       const db = ctx.db;
       const caller = await getAuth(ctx, args.token);
       requireAnyPerm(caller, ["projects", "clients"]);
+      await ensureClientsSchema(db);
       const inserted = await db.insert(clients).values({
         name: args.name,
+        clientType: args.clientType,
         phone: args.phone,
+        crNumber: args.crNumber,
         taxNumber: args.taxNumber,
-        address: args.address,
-        openingBalance: args.openingBalance
+        email: args.email,
+        city: args.city,
+        district: args.district,
+        street: args.street,
+        buildingNumber: args.buildingNumber,
+        subNumber: args.subNumber,
+        postalCode: args.postalCode,
+        address: composeAddress([args.city, args.district, args.street, args.buildingNumber])
       }).returning({ id: clients.id });
       const row = inserted[0];
       if (!row)
@@ -1441,27 +1667,43 @@ var Actions = {
     }
   }),
   updateClient: defineAction({
-    description: "Edits a client's data, including the opening balance.",
+    description: "Edits a client's data.",
     request: import_zod.z.object({
       token: tokenField,
       id: import_zod.z.number().int().positive(),
       name: import_zod.z.string().trim().min(1).max(160),
+      clientType: import_zod.z.enum(["شركة", "مؤسسة", "جهة حكومية", "فرد (شخص)"]).default("شركة"),
       phone: import_zod.z.string().max(30).default(""),
+      crNumber: import_zod.z.string().max(40).default(""),
       taxNumber: import_zod.z.string().max(40).default(""),
-      address: import_zod.z.string().max(300).default(""),
-      openingBalance: import_zod.z.number().default(0)
+      email: import_zod.z.string().max(120).default(""),
+      city: import_zod.z.string().max(80).default(""),
+      district: import_zod.z.string().max(80).default(""),
+      street: import_zod.z.string().max(120).default(""),
+      buildingNumber: import_zod.z.string().max(20).default(""),
+      subNumber: import_zod.z.string().max(20).default(""),
+      postalCode: import_zod.z.string().max(20).default("")
     }),
     response: okSchema,
     handler: async (ctx, args) => {
       const db = ctx.db;
       const caller = await getAuth(ctx, args.token);
       requireAnyPerm(caller, ["projects", "clients", "finance_approval", "accounts"]);
+      await ensureClientsSchema(db);
       await db.update(clients).set({
         name: args.name,
+        clientType: args.clientType,
         phone: args.phone,
+        crNumber: args.crNumber,
         taxNumber: args.taxNumber,
-        address: args.address,
-        openingBalance: args.openingBalance
+        email: args.email,
+        city: args.city,
+        district: args.district,
+        street: args.street,
+        buildingNumber: args.buildingNumber,
+        subNumber: args.subNumber,
+        postalCode: args.postalCode,
+        address: composeAddress([args.city, args.district, args.street, args.buildingNumber])
       }).where(import_drizzle_orm.eq(clients.id, args.id));
       await audit(db, caller.id, caller.username, "update_client", `تعديل عميل: ${args.name}`);
       ctx.invalidateQueries();
@@ -1713,7 +1955,7 @@ var Actions = {
     async handler(ctx, args) {
       const db = ctx.db;
       const caller = await getAuth(ctx, args.token);
-      requireAnyPerm(caller, ["contracts"]);
+      requirePerm(caller, "contract_template_edit");
       await ensureTemplatesSchema(db);
       const error = validateTemplateUpload({
         fileName: args.fileName,
@@ -1743,7 +1985,7 @@ var Actions = {
     handler: async (ctx, args) => {
       const db = ctx.db;
       const caller = await getAuth(ctx, args.token);
-      requireAnyPerm(caller, ["contracts"]);
+      requirePerm(caller, "contract_template_edit");
       await ensureTemplatesSchema(db);
       const rows = await db.select().from(contractTemplates).where(import_drizzle_orm.eq(contractTemplates.id, args.id));
       const row = rows[0];
@@ -1765,7 +2007,7 @@ var Actions = {
     handler: async (ctx, args) => {
       const db = ctx.db;
       const caller = await getAuth(ctx, args.token);
-      requireAnyPerm(caller, ["contracts"]);
+      requirePerm(caller, "contract_template_edit");
       await ensureTemplatesSchema(db);
       const rows = await db.select().from(contractTemplates).where(import_drizzle_orm.eq(contractTemplates.id, args.id));
       const row = rows[0];
@@ -1796,6 +2038,7 @@ var Actions = {
         inspectionReason: import_zod.z.string(),
         decidedByName: import_zod.z.string(),
         decidedAt: import_zod.z.string().nullable(),
+        noAssignment: import_zod.z.boolean(),
         createdAt: import_zod.z.string(),
         assignments: import_zod.z.array(import_zod.z.object({
           id: import_zod.z.number(),
@@ -1811,6 +2054,7 @@ var Actions = {
       const db = ctx.db;
       const caller = await getAuth(ctx, args.token);
       requireAnyPerm(caller, ["projects", "quotations", "dashboard"]);
+      await ensureProjectsSchema(db);
       const projectRows = await db.select().from(projects).orderBy(import_drizzle_orm.desc(projects.id));
       const clientRows = await db.select().from(clients);
       const userRows = await db.select().from(users);
@@ -1834,6 +2078,7 @@ var Actions = {
             inspectionReason: p.inspectionReason,
             decidedByName: p.decidedByName,
             decidedAt: p.decidedAt ? p.decidedAt.toISOString() : null,
+            noAssignment: p.noAssignment,
             createdAt: p.createdAt.toISOString(),
             assignments: assignmentRows.filter((a) => a.projectId === p.id).map((a) => {
               const tech = userById.get(a.technicianId);
@@ -1950,6 +2195,29 @@ var Actions = {
       }
       await db.delete(projects).where(import_drizzle_orm.eq(projects.id, args.id));
       await audit(db, caller.id, caller.username, "delete_project", `حذف مشروع رقم ${args.id}`);
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  setNoAssignment: defineAction({
+    description: "Marks a project as «عدم الإسناد» (no technicians assigned) so a quotation can be created without a site inspection — ملاحظة 3 (v001.003).",
+    request: import_zod.z.object({
+      token: tokenField,
+      projectId: import_zod.z.number().int().positive(),
+      noAssignment: import_zod.z.boolean()
+    }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "projects");
+      await ensureProjectsSchema(db);
+      const rows = await db.select().from(projects).where(import_drizzle_orm.eq(projects.id, args.projectId));
+      const project = rows[0];
+      if (!project)
+        throw new Error("المشروع غير موجود");
+      await db.update(projects).set({ noAssignment: args.noAssignment }).where(import_drizzle_orm.eq(projects.id, args.projectId));
+      await audit(db, caller.id, caller.username, "set_no_assignment", `${args.noAssignment ? "تفعيل" : "إلغاء"} «عدم الإسناد» للمشروع ${project.serial}`);
       ctx.invalidateQueries();
       return { ok: true };
     }
@@ -2633,11 +2901,12 @@ var Actions = {
       const db = ctx.db;
       const caller = await getAuth(ctx, args.token);
       requirePerm(caller, "quotations");
+      await ensureProjectsSchema(db);
       const projectRows = await db.select().from(projects).where(import_drizzle_orm.eq(projects.id, args.projectId));
       const project = projectRows[0];
       if (!project)
         throw new Error("المشروع غير موجود");
-      if (project.status !== "inspection_accepted") {
+      if (project.status !== "inspection_accepted" && !project.noAssignment) {
         throw new Error("يُنشأ عرض السعر بعد قبول معاينة الموقع من مدير المشاريع");
       }
       const settingsRows = await db.select().from(settings).where(import_drizzle_orm.eq(settings.id, 1));
@@ -2931,7 +3200,7 @@ var Actions = {
               projectId: quotation.projectId,
               type: "عقد صيانة",
               title: `عقد صيانة ${quotation.maintenanceType || ""} — ${clientRows[0]?.name ?? ""} (${quotation.maintenanceMonths} شهر)`,
-              status: "prepared",
+              status: "لم يبدأ",
               autoCreated: true,
               startDateHijri: dates.startDateHijri,
               endDateHijri: dates.endDateHijri
@@ -3156,6 +3425,10 @@ var Actions = {
         clientName: import_zod.z.string(),
         type: import_zod.z.string(),
         title: import_zod.z.string(),
+        city: import_zod.z.string(),
+        district: import_zod.z.string(),
+        street: import_zod.z.string(),
+        crNumber: import_zod.z.string(),
         status: import_zod.z.string(),
         startDateHijri: import_zod.z.string(),
         endDateHijri: import_zod.z.string(),
@@ -3163,6 +3436,8 @@ var Actions = {
         repName: import_zod.z.string(),
         repLetter: import_zod.z.string(),
         autoCreated: import_zod.z.boolean(),
+        visitsTotal: import_zod.z.number(),
+        visitsDone: import_zod.z.number(),
         createdAt: import_zod.z.string()
       }))
     }),
@@ -3172,11 +3447,13 @@ var Actions = {
       requirePerm(caller, "contracts");
       await ensureRepsSchema(db);
       await ensureVisitsSchema(db);
+      await ensureContractsSchema(db);
       const contractRows = await db.select().from(contracts).orderBy(import_drizzle_orm.desc(contracts.id));
       const quoteRows = await db.select().from(quotations);
       const projectRows = await db.select().from(projects);
       const clientRows = await db.select().from(clients);
       const repRows = await db.select().from(reps);
+      const visitRows = await db.select().from(visits);
       const quoteById = new Map(quoteRows.map((q) => [q.id, q]));
       const projectById = new Map(projectRows.map((p) => [p.id, p]));
       const clientById = new Map(clientRows.map((c) => [c.id, c]));
@@ -3187,6 +3464,7 @@ var Actions = {
           const project = (c.projectId ? projectById.get(c.projectId) : undefined) ?? (quote ? projectById.get(quote.projectId) : undefined);
           const client = project ? clientById.get(project.clientId) : undefined;
           const rep = c.repId ? repById.get(c.repId) : undefined;
+          const contractVisits = visitRows.filter((v) => v.contractId === c.id);
           return {
             id: c.id,
             serial: c.serial,
@@ -3196,13 +3474,19 @@ var Actions = {
             clientName: client?.name ?? "—",
             type: c.type,
             title: c.title,
-            status: c.status,
+            city: c.city,
+            district: c.district,
+            street: c.street,
+            crNumber: c.crNumber,
+            status: mapContractStatus(c.status),
             startDateHijri: c.startDateHijri,
             endDateHijri: c.endDateHijri,
             repId: c.repId ?? null,
             repName: rep?.name ?? "",
             repLetter: rep?.letter ?? "",
             autoCreated: c.autoCreated,
+            visitsTotal: contractVisits.length,
+            visitsDone: contractVisits.filter((v) => v.status === "done").length,
             createdAt: c.createdAt.toISOString()
           };
         })
@@ -3215,8 +3499,12 @@ var Actions = {
       token: tokenField,
       quotationId: import_zod.z.number().int().positive(),
       repId: import_zod.z.number().int().positive(),
-      type: import_zod.z.enum(["عقود صيانة", "عقود كاميرات", "عقود نظافة (مشهد)", "عقود مكافحة حشرات"]),
-      title: import_zod.z.string().trim().min(1).max(300),
+      type: import_zod.z.enum(["عقود صيانة", "عقود كاميرات", "عقود نظافة (مشهد)", "عقود مكافحة حشرات", "عقود أخرى"]),
+      title: import_zod.z.string().trim().max(300).default(""),
+      city: import_zod.z.string().max(80).default(""),
+      district: import_zod.z.string().max(80).default(""),
+      street: import_zod.z.string().max(120).default(""),
+      crNumber: import_zod.z.string().max(40).default(""),
       startDateHijri: import_zod.z.string().max(20).optional(),
       endDateHijri: import_zod.z.string().max(20).optional()
     }),
@@ -3227,6 +3515,7 @@ var Actions = {
       requirePerm(caller, "contracts");
       await ensureRepsSchema(db);
       await ensureVisitsSchema(db);
+      await ensureContractsSchema(db);
       const quoteRows = await db.select().from(quotations).where(import_drizzle_orm.eq(quotations.id, args.quotationId));
       const quotation = quoteRows[0];
       if (!quotation)
@@ -3239,6 +3528,7 @@ var Actions = {
       const rep = repRows[0];
       if (!rep)
         throw new Error("المندوب غير موجود");
+      const title = args.title.trim().length > 0 ? args.title : composeAddress([args.city, args.district, args.street]);
       let inserted;
       let serial = "";
       let lastError = null;
@@ -3251,8 +3541,12 @@ var Actions = {
             projectId: quotation.projectId,
             repId: rep.id,
             type: args.type,
-            title: args.title,
-            status: "prepared",
+            title,
+            city: args.city,
+            district: args.district,
+            street: args.street,
+            crNumber: args.crNumber,
+            status: "لم يبدأ",
             autoCreated: false,
             startDateHijri: dates.startDateHijri,
             endDateHijri: dates.endDateHijri
@@ -3279,19 +3573,61 @@ var Actions = {
     }
   }),
   updateContractStatus: defineAction({
-    description: "Updates a contract's status (prepared / signed / cancelled).",
+    description: "Updates a contract's status (ساري / قارب على الانتهاء / لم يبدأ / منتهي / ملغي).",
     request: import_zod.z.object({
       token: tokenField,
       id: import_zod.z.number().int().positive(),
-      status: import_zod.z.enum(["prepared", "signed", "cancelled"])
+      status: import_zod.z.enum([
+        "ساري",
+        "قارب على الانتهاء",
+        "لم يبدأ",
+        "منتهي",
+        "ملغي",
+        "prepared",
+        "signed",
+        "cancelled"
+      ])
     }),
     response: okSchema,
     handler: async (ctx, args) => {
       const db = ctx.db;
       const caller = await getAuth(ctx, args.token);
       requirePerm(caller, "contracts");
-      await db.update(contracts).set({ status: args.status }).where(import_drizzle_orm.eq(contracts.id, args.id));
-      await audit(db, caller.id, caller.username, "update_contract", `تحديث حالة عقد رقم ${args.id} إلى ${args.status}`);
+      const status = mapContractStatus(args.status);
+      await db.update(contracts).set({ status }).where(import_drizzle_orm.eq(contracts.id, args.id));
+      await audit(db, caller.id, caller.username, "update_contract", `تحديث حالة عقد رقم ${args.id} إلى ${status}`);
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  deleteContract: defineAction({
+    description: "Deletes a contract only when no work has been done on it (no started visits, no invoice for its quotation, and not an active/expiring contract).",
+    request: import_zod.z.object({ token: tokenField, id: import_zod.z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "contracts");
+      await ensureVisitsSchema(db);
+      const rows = await db.select().from(contracts).where(import_drizzle_orm.eq(contracts.id, args.id));
+      const contract = rows[0];
+      if (!contract)
+        throw new Error("العقد غير موجود");
+      const status = mapContractStatus(contract.status);
+      const visitRows = await db.select().from(visits).where(import_drizzle_orm.eq(visits.contractId, args.id));
+      const workedVisits = visitRows.filter((v) => v.status !== "scheduled");
+      let hasInvoice = false;
+      if (contract.quotationId) {
+        const invoiceRows = await db.select().from(invoices).where(import_drizzle_orm.eq(invoices.quotationId, contract.quotationId));
+        hasInvoice = invoiceRows.length > 0;
+      }
+      if (workedVisits.length > 0 || hasInvoice || status === "ساري" || status === "قارب على الانتهاء") {
+        await audit(db, caller.id, caller.username, "delete_contract_denied", `محاولة حذف عقد تم العمل عليه ${contract.serial}`);
+        throw new Error("لا يمكن حذف عقد تم العمل عليه");
+      }
+      await db.delete(visits).where(import_drizzle_orm.eq(visits.contractId, args.id));
+      await db.delete(contracts).where(import_drizzle_orm.eq(contracts.id, args.id));
+      await audit(db, caller.id, caller.username, "delete_contract", `حذف عقد ${contract.serial}`);
       ctx.invalidateQueries();
       return { ok: true };
     }
@@ -3349,6 +3685,8 @@ var Actions = {
         notes: import_zod.z.string(),
         quotationId: import_zod.z.number().nullable(),
         quotationSerial: import_zod.z.string(),
+        hasSurvey: import_zod.z.boolean(),
+        surveyStatus: import_zod.z.string(),
         createdAt: import_zod.z.string()
       }))
     }),
@@ -3357,7 +3695,10 @@ var Actions = {
       const caller = await getAuth(ctx, args.token);
       requireAnyPerm(caller, ["visits"]);
       await ensureVisitsSchema(db);
+      await ensureVisitSurveySchema(db);
       const visitRows = await db.select().from(visits);
+      const surveyRows = await db.select().from(visitSurveys);
+      const surveyByVisitId = new Map(surveyRows.map((s) => [s.visitId, s]));
       const contractRows = await db.select().from(contracts);
       const quoteRows = await db.select().from(quotations);
       const projectRows = await db.select().from(projects);
@@ -3380,6 +3721,7 @@ var Actions = {
         const visitQuote = v.quotationId ? quoteById.get(v.quotationId) : undefined;
         const assignment = v.assignmentId ? assignmentById.get(v.assignmentId) : undefined;
         const due = v.status === "scheduled" && isVisitDue(v.scheduledDateGregorian, today);
+        const survey = surveyByVisitId.get(v.id);
         return {
           id: v.id,
           contractId: v.contractId,
@@ -3400,6 +3742,8 @@ var Actions = {
           notes: v.notes,
           quotationId: v.quotationId ?? null,
           quotationSerial: visitQuote?.serial ?? "",
+          hasSurvey: !!survey,
+          surveyStatus: survey?.status ?? "",
           createdAt: v.createdAt.toISOString(),
           _dueSort: due ? 0 : 1
         };
@@ -3570,6 +3914,314 @@ var Actions = {
       const { contract, client } = await getVisitContext(db, visit);
       await notifyRoleUsers(db, "projects_manager", "ملاحظات زيارة — جاهزة لعرض سعر", `الزيارة رقم ${visit.visitNo} للعقد ${contract?.serial ?? ""} — العميل: ${client?.name ?? "—"} — الملاحظات: ${args.notes}`, caller.id);
       await audit(db, caller.id, caller.username, "record_visit_notes", `تسجيل ملاحظات الزيارة رقم ${visit.visitNo} للعقد ${contract?.serial ?? ""}`);
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  submitVisitSurvey: defineAction({
+    description: "The assigned technician submits the 19-item site-visit survey (with optional photos/videos) after accepting the visit; the visit is marked done and projects management is notified to review it.",
+    request: import_zod.z.object({
+      token: tokenField,
+      visitId: import_zod.z.number().int().positive(),
+      items: import_zod.z.array(import_zod.z.object({
+        itemKey: import_zod.z.string(),
+        choice: visitSurveyChoiceEnum,
+        note: import_zod.z.string().max(500).default("")
+      })),
+      media: import_zod.z.array(import_zod.z.object({
+        kind: import_zod.z.enum(["photo", "video"]),
+        fileName: import_zod.z.string().max(200).default(""),
+        mimeType: import_zod.z.string().max(100).default(""),
+        dataBase64: import_zod.z.string().min(1).max(30000000)
+      })).default([])
+    }),
+    response: import_zod.z.object({ surveyId: import_zod.z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["visits", "my_tasks"]);
+      await ensureVisitSurveySchema(db);
+      const visit = await getVisitOrThrow(db, args.visitId);
+      const isAssignedTech = visit.technicianId === caller.id;
+      const canManage = caller.role === "admin" || permsOf(caller).includes("projects");
+      if (!isAssignedTech && !canManage) {
+        throw new Error("تعبئة الاستبيان تكون من الفني المسندة إليه أو مدير المشاريع");
+      }
+      if (visit.status !== "accepted") {
+        throw new Error("تعبئة الاستبيان تكون بعد اعتماد الفني مهمة الزيارة");
+      }
+      const existing = await db.select().from(visitSurveys).where(import_drizzle_orm.eq(visitSurveys.visitId, args.visitId));
+      if (existing[0]) {
+        throw new Error("أُرسل استبيان لهذه الزيارة مسبقًا");
+      }
+      const expectedKeys = VISIT_SURVEY_ITEMS.map((i) => i.key);
+      const givenKeys = args.items.map((i) => i.itemKey);
+      if (givenKeys.length !== expectedKeys.length || new Set(givenKeys).size !== expectedKeys.length || !expectedKeys.every((k) => givenKeys.includes(k))) {
+        throw new Error("الاستبيان غير مكتمل — أجب عن كل البنود");
+      }
+      const itemByKey = new Map(VISIT_SURVEY_ITEMS.map((i) => [i.key, i]));
+      for (const item of args.items) {
+        if (item.choice === "note" && !item.note.trim()) {
+          throw new Error("اكتب الملاحظة للبند");
+        }
+      }
+      if (args.media.length > 10) {
+        throw new Error("عدد الملفات المرفقة يتجاوز 10");
+      }
+      for (const m of args.media) {
+        const bytes = Buffer.from(m.dataBase64, "base64");
+        if (bytes.length === 0)
+          throw new Error("الملف فارغ");
+        if (bytes.length > 20 * 1024 * 1024) {
+          throw new Error("حجم الملف يتجاوز 20 ميجابايت");
+        }
+      }
+      const noteItems = args.items.filter((i) => i.choice === "note");
+      const noteCount = noteItems.length;
+      const inserted = await db.insert(visitSurveys).values({
+        visitId: args.visitId,
+        contractId: visit.contractId,
+        technicianId: caller.id,
+        status: "submitted"
+      }).returning({ id: visitSurveys.id });
+      const survey = inserted[0];
+      if (!survey)
+        throw new Error("تعذّر حفظ الاستبيان");
+      for (const item of args.items) {
+        const def = itemByKey.get(item.itemKey);
+        await db.insert(visitSurveyItems).values({
+          surveyId: survey.id,
+          itemKey: def.key,
+          itemLabel: def.label,
+          itemGroup: def.group,
+          sortOrder: def.order,
+          choice: item.choice,
+          note: item.note
+        });
+      }
+      for (const m of args.media) {
+        const blobKey = `data:${m.mimeType || (m.kind === "photo" ? "image/jpeg" : "video/mp4")};base64,${m.dataBase64}`;
+        await db.insert(visitSurveyMedia).values({
+          surveyId: survey.id,
+          blobKey,
+          kind: m.kind,
+          fileName: m.fileName,
+          mimeType: m.mimeType,
+          uploadedBy: caller.id,
+          uploadedByName: caller.fullName
+        });
+      }
+      const summary = noteCount > 0 ? (`استبيان الزيارة — ${noteCount} ملاحظة: ` + noteItems.map((i) => `${itemByKey.get(i.itemKey).label}: ${i.note}`).join("; ")).slice(0, 2000) : "استبيان الزيارة — لا توجد ملاحظات";
+      await db.update(visits).set({ status: "done", notes: summary }).where(import_drizzle_orm.eq(visits.id, args.visitId));
+      const { contract, client } = await getVisitContext(db, visit);
+      await notifyRoleUsers(db, "projects_manager", "استبيان زيارة — جاهز للمراجعة", `الزيارة رقم ${visit.visitNo} للعقد ${contract?.serial ?? ""} — العميل: ${client?.name ?? "—"} — الفني: ${caller.fullName} — ${noteCount} ملاحظة`, caller.id);
+      await audit(db, caller.id, caller.username, "submit_visit_survey", `إرسال استبيان الزيارة رقم ${visit.visitNo} للعقد ${contract?.serial ?? ""} — ${noteCount} ملاحظة`);
+      ctx.invalidateQueries();
+      return { surveyId: survey.id };
+    }
+  }),
+  getVisitSurvey: defineAction({
+    description: "Returns one visit's submitted survey with its 19 items and attached media.",
+    request: import_zod.z.object({ token: tokenField, visitId: import_zod.z.number().int().positive() }),
+    response: import_zod.z.object({
+      survey: import_zod.z.object({
+        id: import_zod.z.number(),
+        visitId: import_zod.z.number(),
+        contractId: import_zod.z.number(),
+        contractSerial: import_zod.z.string(),
+        clientName: import_zod.z.string(),
+        visitNo: import_zod.z.number(),
+        technicianId: import_zod.z.number(),
+        technicianName: import_zod.z.string(),
+        status: import_zod.z.string(),
+        submittedAt: import_zod.z.string(),
+        reviewedAt: import_zod.z.string().nullable(),
+        reviewedByName: import_zod.z.string(),
+        reviewNote: import_zod.z.string()
+      }),
+      items: import_zod.z.array(import_zod.z.object({
+        itemKey: import_zod.z.string(),
+        itemLabel: import_zod.z.string(),
+        itemGroup: import_zod.z.string(),
+        sortOrder: import_zod.z.number(),
+        choice: import_zod.z.string(),
+        note: import_zod.z.string()
+      })),
+      media: import_zod.z.array(import_zod.z.object({
+        id: import_zod.z.number(),
+        kind: import_zod.z.string(),
+        fileName: import_zod.z.string(),
+        mimeType: import_zod.z.string(),
+        url: import_zod.z.string(),
+        uploadedByName: import_zod.z.string()
+      }))
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "visit_survey");
+      await ensureVisitSurveySchema(db);
+      const visit = await getVisitOrThrow(db, args.visitId);
+      if (caller.role === "technician" && visit.technicianId !== caller.id) {
+        throw new Error("يمكنك عرض استبيان زياراتك فقط");
+      }
+      const surveyRows = await db.select().from(visitSurveys).where(import_drizzle_orm.eq(visitSurveys.visitId, args.visitId));
+      const survey = surveyRows[0];
+      if (!survey)
+        throw new Error("لا يوجد استبيان لهذه الزيارة");
+      const { contract, client } = await getVisitContext(db, visit);
+      const userRows = await db.select().from(users);
+      const userById = new Map(userRows.map((u) => [u.id, u]));
+      const itemRows = await db.select().from(visitSurveyItems).where(import_drizzle_orm.eq(visitSurveyItems.surveyId, survey.id)).orderBy(import_drizzle_orm.asc(visitSurveyItems.sortOrder));
+      const mediaRows = await db.select().from(visitSurveyMedia).where(import_drizzle_orm.eq(visitSurveyMedia.surveyId, survey.id)).orderBy(import_drizzle_orm.asc(visitSurveyMedia.id));
+      return {
+        survey: {
+          id: survey.id,
+          visitId: survey.visitId,
+          contractId: survey.contractId,
+          contractSerial: contract?.serial ?? "—",
+          clientName: client?.name ?? "—",
+          visitNo: visit.visitNo,
+          technicianId: survey.technicianId,
+          technicianName: userById.get(survey.technicianId)?.fullName ?? "—",
+          status: survey.status,
+          submittedAt: survey.submittedAt.toISOString(),
+          reviewedAt: survey.reviewedAt ? survey.reviewedAt.toISOString() : null,
+          reviewedByName: survey.reviewedBy ? userById.get(survey.reviewedBy)?.fullName ?? "" : "",
+          reviewNote: survey.reviewNote
+        },
+        items: itemRows.map((i) => ({
+          itemKey: i.itemKey,
+          itemLabel: i.itemLabel,
+          itemGroup: i.itemGroup,
+          sortOrder: i.sortOrder,
+          choice: i.choice,
+          note: i.note
+        })),
+        media: mediaRows.map((m) => ({
+          id: m.id,
+          kind: m.kind,
+          fileName: m.fileName,
+          mimeType: m.mimeType,
+          url: m.blobKey,
+          uploadedByName: m.uploadedByName
+        }))
+      };
+    }
+  }),
+  listVisitSurveys: defineAction({
+    description: "Lists submitted visit surveys for review; technicians see only their own surveys.",
+    request: import_zod.z.object({
+      token: tokenField,
+      status: import_zod.z.enum(["all", "submitted", "reviewed"]).default("all")
+    }),
+    response: import_zod.z.object({
+      surveys: import_zod.z.array(import_zod.z.object({
+        id: import_zod.z.number(),
+        visitId: import_zod.z.number(),
+        contractId: import_zod.z.number(),
+        contractSerial: import_zod.z.string(),
+        contractType: import_zod.z.string(),
+        clientName: import_zod.z.string(),
+        visitNo: import_zod.z.number(),
+        technicianId: import_zod.z.number(),
+        technicianName: import_zod.z.string(),
+        status: import_zod.z.string(),
+        noteCount: import_zod.z.number(),
+        mediaCount: import_zod.z.number(),
+        submittedAt: import_zod.z.string(),
+        reviewedAt: import_zod.z.string().nullable(),
+        reviewedByName: import_zod.z.string()
+      }))
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "visit_survey");
+      await ensureVisitSurveySchema(db);
+      const surveyRows = await db.select().from(visitSurveys).orderBy(import_drizzle_orm.desc(visitSurveys.id));
+      const itemRows = await db.select().from(visitSurveyItems);
+      const mediaRows = await db.select().from(visitSurveyMedia);
+      const visitRows = await db.select().from(visits);
+      const contractRows = await db.select().from(contracts);
+      const quoteRows = await db.select().from(quotations);
+      const projectRows = await db.select().from(projects);
+      const clientRows = await db.select().from(clients);
+      const userRows = await db.select().from(users);
+      const visitById = new Map(visitRows.map((v) => [v.id, v]));
+      const contractById = new Map(contractRows.map((c) => [c.id, c]));
+      const quoteById = new Map(quoteRows.map((q) => [q.id, q]));
+      const projectById = new Map(projectRows.map((p) => [p.id, p]));
+      const clientById = new Map(clientRows.map((c) => [c.id, c]));
+      const userById = new Map(userRows.map((u) => [u.id, u]));
+      const noteCountBySurvey = new Map;
+      for (const i of itemRows) {
+        if (i.choice === "note") {
+          noteCountBySurvey.set(i.surveyId, (noteCountBySurvey.get(i.surveyId) ?? 0) + 1);
+        }
+      }
+      const mediaCountBySurvey = new Map;
+      for (const m of mediaRows) {
+        mediaCountBySurvey.set(m.surveyId, (mediaCountBySurvey.get(m.surveyId) ?? 0) + 1);
+      }
+      const isTechnician = caller.role === "technician";
+      const surveys = surveyRows.filter((s) => !isTechnician || s.technicianId === caller.id).filter((s) => args.status === "all" || s.status === args.status).map((s) => {
+        const visit = visitById.get(s.visitId);
+        const contract = contractById.get(s.contractId);
+        const quote = contract?.quotationId ? quoteById.get(contract.quotationId) : undefined;
+        const project = (contract?.projectId ? projectById.get(contract.projectId) : undefined) ?? (quote ? projectById.get(quote.projectId) : undefined);
+        const client = project ? clientById.get(project.clientId) : undefined;
+        return {
+          id: s.id,
+          visitId: s.visitId,
+          contractId: s.contractId,
+          contractSerial: contract?.serial ?? "—",
+          contractType: contract?.type ?? "",
+          clientName: client?.name ?? "—",
+          visitNo: visit?.visitNo ?? 0,
+          technicianId: s.technicianId,
+          technicianName: userById.get(s.technicianId)?.fullName ?? "—",
+          status: s.status,
+          noteCount: noteCountBySurvey.get(s.id) ?? 0,
+          mediaCount: mediaCountBySurvey.get(s.id) ?? 0,
+          submittedAt: s.submittedAt.toISOString(),
+          reviewedAt: s.reviewedAt ? s.reviewedAt.toISOString() : null,
+          reviewedByName: s.reviewedBy ? userById.get(s.reviewedBy)?.fullName ?? "" : ""
+        };
+      });
+      return { surveys };
+    }
+  }),
+  reviewVisitSurvey: defineAction({
+    description: "Projects management reviews a submitted visit survey, marking it reviewed with an optional note.",
+    request: import_zod.z.object({
+      token: tokenField,
+      surveyId: import_zod.z.number().int().positive(),
+      reviewNote: import_zod.z.string().max(500).default("")
+    }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "visit_survey");
+      await ensureVisitSurveySchema(db);
+      if (caller.role === "technician") {
+        throw new Error("مراجعة الاستبيان من صلاحيات إدارة المشاريع");
+      }
+      const rows = await db.select().from(visitSurveys).where(import_drizzle_orm.eq(visitSurveys.id, args.surveyId));
+      const survey = rows[0];
+      if (!survey)
+        throw new Error("الاستبيان غير موجود");
+      if (survey.status !== "submitted") {
+        throw new Error("هذا الاستبيان رُوجع مسبقًا");
+      }
+      await db.update(visitSurveys).set({
+        status: "reviewed",
+        reviewedAt: new Date,
+        reviewedBy: caller.id,
+        reviewNote: args.reviewNote
+      }).where(import_drizzle_orm.eq(visitSurveys.id, args.surveyId));
+      await audit(db, caller.id, caller.username, "review_visit_survey", `مراجعة استبيان الزيارة رقم ${args.surveyId}${args.reviewNote ? ` — ${args.reviewNote}` : ""}`);
       ctx.invalidateQueries();
       return { ok: true };
     }
@@ -4830,6 +5482,243 @@ var Actions = {
         totalDebts: round2(debts),
         myPendingTasks: assignmentRows.filter((a) => a.technicianId === caller.id && !a.acceptedAt).length,
         unread: noteRows.filter((n) => !n.read).length
+      };
+    }
+  }),
+  getDecisionReports: defineAction({
+    description: "Decision-support reports for the dashboard (ملاحظة 7, v001.003): status breakdowns, expiring contracts, revenue, top clients, visits summary, monthly trend and technician workload, with optional filters.",
+    request: import_zod.z.object({
+      token: tokenField,
+      from: import_zod.z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+      to: import_zod.z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+      clientId: import_zod.z.number().int().positive().optional(),
+      contractType: import_zod.z.string().max(120).optional(),
+      repId: import_zod.z.number().int().positive().optional()
+    }),
+    response: import_zod.z.object({
+      projectsByStatus: import_zod.z.array(import_zod.z.object({ status: import_zod.z.string(), count: import_zod.z.number() })),
+      quotationsByStatus: import_zod.z.array(import_zod.z.object({ status: import_zod.z.string(), count: import_zod.z.number(), total: import_zod.z.number() })),
+      contractsByStatus: import_zod.z.array(import_zod.z.object({ status: import_zod.z.string(), count: import_zod.z.number() })),
+      contractsExpiringSoon: import_zod.z.array(import_zod.z.object({
+        id: import_zod.z.number(),
+        serial: import_zod.z.string(),
+        clientName: import_zod.z.string(),
+        endDateHijri: import_zod.z.string(),
+        status: import_zod.z.string()
+      })),
+      revenue: import_zod.z.object({
+        invoicedTotal: import_zod.z.number(),
+        paidTotal: import_zod.z.number(),
+        remainingTotal: import_zod.z.number(),
+        quotationsTotal: import_zod.z.number()
+      }),
+      topClients: import_zod.z.array(import_zod.z.object({
+        clientId: import_zod.z.number(),
+        clientName: import_zod.z.string(),
+        total: import_zod.z.number(),
+        paid: import_zod.z.number(),
+        remaining: import_zod.z.number()
+      })),
+      visitsSummary: import_zod.z.object({
+        scheduled: import_zod.z.number(),
+        done: import_zod.z.number(),
+        overdue: import_zod.z.number(),
+        total: import_zod.z.number()
+      }),
+      monthlyTrend: import_zod.z.array(import_zod.z.object({
+        month: import_zod.z.string(),
+        projects: import_zod.z.number(),
+        quotations: import_zod.z.number(),
+        invoices: import_zod.z.number(),
+        revenue: import_zod.z.number()
+      })),
+      technicianWorkload: import_zod.z.array(import_zod.z.object({
+        technicianId: import_zod.z.number(),
+        name: import_zod.z.string(),
+        assigned: import_zod.z.number(),
+        accepted: import_zod.z.number(),
+        visitsDone: import_zod.z.number()
+      }))
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "dashboard");
+      await ensureVisitsSchema(db);
+      await ensureContractsSchema(db);
+      await ensureProjectsSchema(db);
+      const dateOf = (d) => {
+        if (typeof d === "string")
+          return d.slice(0, 10);
+        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+      };
+      const inRange = (d) => {
+        const s = dateOf(d);
+        if (args.from && s < args.from)
+          return false;
+        if (args.to && s > args.to)
+          return false;
+        return true;
+      };
+      const groupCount = (rows, key) => {
+        const map = new Map;
+        for (const r of rows)
+          map.set(key(r), (map.get(key(r)) ?? 0) + 1);
+        return [...map.entries()].map(([status, count]) => ({ status, count })).sort((a, b) => b.count - a.count || a.status.localeCompare(b.status));
+      };
+      const projectRows = await db.select().from(projects);
+      const quoteRows = await db.select().from(quotations);
+      const contractRows = await db.select().from(contracts);
+      const invoiceRows = await db.select().from(invoices);
+      const paymentRows = await db.select().from(payments);
+      const visitRows = await db.select().from(visits);
+      const clientRows = await db.select().from(clients);
+      const userRows = await db.select().from(users);
+      const assignmentRows = await db.select().from(assignments);
+      const projectById = new Map(projectRows.map((p) => [p.id, p]));
+      const quoteById = new Map(quoteRows.map((q) => [q.id, q]));
+      const clientById = new Map(clientRows.map((c) => [c.id, c]));
+      const contractProject = (c) => (c.projectId ? projectById.get(c.projectId) : undefined) ?? (c.quotationId ? projectById.get(quoteById.get(c.quotationId)?.projectId ?? -1) : undefined);
+      const projects2 = projectRows.filter((p) => (!args.clientId || p.clientId === args.clientId) && inRange(p.createdAt));
+      const quotations2 = quoteRows.filter((q) => {
+        const p = projectById.get(q.projectId);
+        if (args.clientId && p?.clientId !== args.clientId)
+          return false;
+        return inRange(q.createdAt);
+      });
+      const contracts2 = contractRows.filter((c) => {
+        if (args.contractType && c.type !== args.contractType)
+          return false;
+        if (args.repId && c.repId !== args.repId)
+          return false;
+        const p = contractProject(c);
+        if (args.clientId && p?.clientId !== args.clientId)
+          return false;
+        return inRange(c.createdAt);
+      });
+      const invoices2 = invoiceRows.filter((i) => (!args.clientId || i.clientId === args.clientId) && inRange(i.createdAt));
+      const invoiceIds = new Set(invoices2.map((i) => i.id));
+      const invoicePayments = paymentRows.filter((p) => invoiceIds.has(p.invoiceId ?? -1));
+      const quotationsByStatusMap = new Map;
+      for (const q of quotations2) {
+        const cur = quotationsByStatusMap.get(q.status) ?? { count: 0, total: 0 };
+        cur.count += 1;
+        cur.total = round2(cur.total + q.total);
+        quotationsByStatusMap.set(q.status, cur);
+      }
+      const invoicedTotal = round2(invoices2.reduce((s, i) => s + i.total, 0));
+      const paidTotal = round2(invoicePayments.reduce((s, p) => s + p.amount, 0));
+      const topByClient = new Map;
+      for (const inv of invoices2) {
+        const cur = topByClient.get(inv.clientId) ?? { total: 0, paid: 0 };
+        cur.total = round2(cur.total + inv.total);
+        topByClient.set(inv.clientId, cur);
+      }
+      for (const p of invoicePayments) {
+        const inv = invoiceRows.find((i) => i.id === p.invoiceId);
+        if (!inv)
+          continue;
+        const cur = topByClient.get(inv.clientId);
+        if (cur)
+          cur.paid = round2(cur.paid + p.amount);
+      }
+      const topClients = [...topByClient.entries()].map(([clientId, v]) => ({
+        clientId,
+        clientName: clientById.get(clientId)?.name ?? "—",
+        total: v.total,
+        paid: v.paid,
+        remaining: round2(v.total - v.paid)
+      })).sort((a, b) => b.total - a.total).slice(0, 10);
+      const visits2 = visitRows.filter((v) => {
+        if (args.clientId) {
+          const c = contractRows.find((x) => x.id === v.contractId);
+          const p = c ? contractProject(c) : undefined;
+          if (p?.clientId !== args.clientId)
+            return false;
+        }
+        return inRange(v.createdAt);
+      });
+      const today = todayStrServer();
+      const visitsSummary = {
+        scheduled: visits2.filter((v) => v.status === "scheduled").length,
+        done: visits2.filter((v) => v.status === "done").length,
+        overdue: visits2.filter((v) => v.status !== "done" && dateOf(v.scheduledDateGregorian) < today).length,
+        total: visits2.length
+      };
+      const months = [];
+      if (args.from && args.to) {
+        const [fy, fm] = args.from.split("-").map(Number);
+        const [ty, tm] = args.to.split("-").map(Number);
+        let y = fy;
+        let m = fm;
+        while (y < ty || y === ty && m <= tm) {
+          months.push(`${y}-${String(m).padStart(2, "0")}`);
+          m += 1;
+          if (m > 12) {
+            m = 1;
+            y += 1;
+          }
+          if (months.length > 36)
+            break;
+        }
+      } else {
+        const now = new Date;
+        for (let i = 5;i >= 0; i--) {
+          const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+          months.push(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`);
+        }
+      }
+      const monthOf = (d) => {
+        if (typeof d === "string")
+          return d.slice(0, 7);
+        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+      };
+      const monthlyTrend = months.map((month) => ({
+        month,
+        projects: projectRows.filter((p) => monthOf(p.createdAt) === month && (!args.clientId || p.clientId === args.clientId)).length,
+        quotations: quoteRows.filter((q) => {
+          if (monthOf(q.createdAt) !== month)
+            return false;
+          const p = projectById.get(q.projectId);
+          return !args.clientId || p?.clientId === args.clientId;
+        }).length,
+        invoices: invoices2.filter((i) => monthOf(i.createdAt) === month).length,
+        revenue: round2(invoices2.filter((i) => monthOf(i.createdAt) === month).reduce((s, i) => s + i.total, 0))
+      }));
+      const technicianWorkload = userRows.filter((u) => u.role === "technician").map((u) => {
+        const assignedRows = assignmentRows.filter((a) => a.technicianId === u.id && inRange(a.createdAt));
+        return {
+          technicianId: u.id,
+          name: u.fullName,
+          assigned: assignedRows.length,
+          accepted: assignedRows.filter((a) => a.acceptedAt).length,
+          visitsDone: visitRows.filter((v) => v.technicianId === u.id && v.status === "done" && inRange(v.createdAt)).length
+        };
+      }).sort((a, b) => b.assigned - a.assigned || a.name.localeCompare(b.name));
+      return {
+        projectsByStatus: groupCount(projects2, (p) => p.status),
+        quotationsByStatus: [...quotationsByStatusMap.entries()].map(([status, v]) => ({ status, count: v.count, total: v.total })).sort((a, b) => b.count - a.count || a.status.localeCompare(b.status)),
+        contractsByStatus: groupCount(contracts2, (c) => mapContractStatus(c.status)),
+        contractsExpiringSoon: contracts2.filter((c) => mapContractStatus(c.status) === "قارب على الانتهاء").map((c) => {
+          const proj = contractProject(c);
+          return {
+            id: c.id,
+            serial: c.serial,
+            clientName: proj ? clientById.get(proj.clientId)?.name ?? "—" : "—",
+            endDateHijri: c.endDateHijri,
+            status: "قارب على الانتهاء"
+          };
+        }),
+        revenue: {
+          invoicedTotal,
+          paidTotal,
+          remainingTotal: round2(invoicedTotal - paidTotal),
+          quotationsTotal: round2(quotations2.reduce((s, q) => s + q.total, 0))
+        },
+        topClients,
+        visitsSummary,
+        monthlyTrend,
+        technicianWorkload
       };
     }
   }),

@@ -3,13 +3,14 @@
 // ثم ينفّذ الأكشن المقابل من api/mrg-actions.js (مجمّع من server/src/actions.ts).
 // - login عام؛ باقي الأكشنات تتطلب Bearer token صالحًا وrev مطابقًا.
 // - عند نجاح login يحقن الموزّع JWT في result.token (الأكشن نفسه يعيد token: "").
-// - الصلاحيات لكل مستخدم مخزّنة JSON في mrg_users.permissions (19 شاشة):
+// - الصلاحيات لكل مستخدم مخزّنة JSON في mrg_users.permissions (21 صلاحية:
+//   20 شاشة + صلاحية تعديل قالب العقد):
 //   الموزّع يفرض (أ) بوابات أدوار صارمة للأكشنات الحساسة (gmDecision لـ
 //   gm/admin فقط، الإعدادات/النسخ/التصفير لـ admin فقط، حذف المستخدمين لـ
 //   admin فقط، إنشاء/تعديل المستخدمين لـ admin/accounts مع قيود الحسابات)،
 //   و(ب) بوابة شاشات من الصلاحيات المخزّنة لباقي الأكشنات (يطابق منطق
 //   requirePerm/requireAnyPerm داخل المعالجات)؛ مدير النظام يتجاوز بوابات
-//   الشاشات (19/19). المعالجات نفسها تعيد التحقق من الصلاحيات أيضًا.
+//   الشاشات (21/21). المعالجات نفسها تعيد التحقق من الصلاحيات أيضًا.
 // - لا يوجد أكشن bootstrap في النظام المدمج (لوحة المتابعة getDashboard
 //   والإعدادات getSettings بدلًا منه)؛ وgetSettings لا يعيد setup_code أصلًا.
 const lib = require("./_lib");
@@ -76,15 +77,18 @@ const ACTION_SCREENS = {
   listContracts: ["contracts"],
   createContract: ["contracts"],
   updateContractStatus: ["contracts"],
+  deleteContract: ["contracts"],
+  setNoAssignment: ["projects"],
+  getDecisionReports: ["dashboard"],
   listReps: ["reps", "contracts"],
   createRep: ["reps"],
   updateRep: ["reps"],
   deleteRep: ["reps"],
   listTemplates: ["contracts"],
   getTemplate: ["contracts"],
-  uploadTemplate: ["contracts"],
-  deleteTemplate: ["contracts"],
-  setDefaultTemplate: ["contracts"],
+  uploadTemplate: ["contract_template_edit"],
+  deleteTemplate: ["contract_template_edit"],
+  setDefaultTemplate: ["contract_template_edit"],
   approveFinancial: ["finance_approval"],
   recordPayment: ["finance_approval", "accounts"],
   listPayments: ["finance_approval", "accounts", "reports"],
@@ -195,7 +199,7 @@ async function handle(req, res) {
     }
   }
 
-  // بوابة الشاشات من الصلاحيات المخزّنة (مدير النظام 19/19 يتجاوزها).
+  // بوابة الشاشات من الصلاحيات المخزّنة (مدير النظام 21/21 يتجاوزها).
   const screens = ACTION_SCREENS[action];
   if (screens && user.role !== "admin" && !screens.some((s) => permissions.includes(s))) {
     return lib.sendJson(res, 403, { error: { message: "ليست لديك صلاحية لهذا الإجراء", code: "forbidden" } });
