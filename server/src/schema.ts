@@ -82,6 +82,22 @@ export const contractTemplates = pgTable("mrg_contract_templates", {
   createdAt: ts("created_at"),
 });
 
+// فروع العملاء — v001.004 (ق-003): الفرع يختلف عن العميل الأب بالعنوان
+// فقط؛ الرقم الضريبي والسجل التجاري يُعرضان من العميل الأب ولا يُخزنان هنا.
+export const clientBranches = pgTable("mrg_client_branches", {
+  id: serial("id").primaryKey(),
+  clientId: integer("client_id").notNull(),
+  name: text("name").notNull().default(""),
+  city: text("city").notNull().default(""),
+  district: text("district").notNull().default(""),
+  street: text("street").notNull().default(""),
+  buildingNumber: text("building_number").notNull().default(""),
+  subNumber: text("sub_number").notNull().default(""),
+  postalCode: text("postal_code").notNull().default(""),
+  address: text("address").notNull().default(""),
+  createdAt: ts("created_at"),
+});
+
 export const projects = pgTable("mrg_projects", {
   id: serial("id").primaryKey(),
   serial: text("serial").notNull().unique(),
@@ -142,6 +158,11 @@ export const quotations = pgTable("mrg_quotations", {
   // Id of the newer revision that replaced this one (null = current).
   supersededBy: integer("superseded_by"),
   projectId: integer("project_id").notNull(),
+  // v001.004 (ق-001): 'assigned' = عرض يُسند للفنيين (الافتراضي؛ وكل
+  // العروض القديمة تُعامل assigned) | 'preliminary' = عرض مبدئي.
+  kind: text("kind").notNull().default("assigned"),
+  // v001.004 (ق-003): الفرع الذي صدر له العرض (NULL = عنوان العميل الأب).
+  branchId: integer("branch_id"),
   status: text("status").notNull().default("draft"),
   taxRate: doublePrecision("tax_rate").notNull().default(15),
   subtotal: doublePrecision("subtotal").notNull().default(0),
@@ -195,13 +216,15 @@ export const contracts = pgTable("mrg_contracts", {
   quotationId: integer("quotation_id"),
   projectId: integer("project_id"),
   repId: integer("rep_id"),
-  type: text("type").notNull().default("عقد صيانة"),
+  type: text("type").notNull().default("عقود صيانة"),
   title: text("title").notNull().default(""),
   // عنوان العقد (ملاحظة 2) + السجل التجاري للعميل — v001.003.
   city: text("city").notNull().default(""),
   district: text("district").notNull().default(""),
   street: text("street").notNull().default(""),
   crNumber: text("cr_number").notNull().default(""),
+  // v001.004 (ق-003): الفرع الذي صدر له العقد (NULL = عنوان العميل الأب).
+  branchId: integer("branch_id"),
   status: text("status").notNull().default("prepared"),
   autoCreated: boolean("auto_created").notNull().default(false),
   // تواريخ العقد بالهجري "DD/MM/YYYY" بأرقام غربية — تحدد الزيارات الشهرية.
@@ -384,6 +407,10 @@ export const invoices = pgTable("mrg_invoices", {
   quotationId: integer("quotation_id").notNull().unique(),
   projectId: integer("project_id").notNull(),
   clientId: integer("client_id").notNull(),
+  // v001.004 (ق-003/E-07): الفرع + لقطة اسمه وعنوانه وقت الإصدار.
+  branchId: integer("branch_id"),
+  branchName: text("branch_name").notNull().default(""),
+  branchAddress: text("branch_address").notNull().default(""),
   subtotal: doublePrecision("subtotal").notNull().default(0),
   maintenanceAmount: doublePrecision("maintenance_amount").notNull().default(0),
   taxRate: doublePrecision("tax_rate").notNull().default(15),

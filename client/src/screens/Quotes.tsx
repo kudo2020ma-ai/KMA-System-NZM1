@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
 CheckCircle2,
+ChevronDown,
 FileText,
 Plus,
 Printer,
@@ -14,6 +15,7 @@ import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../../server/src/actions";
 import { api, type ApiResponse } from "../api";
 import {
+QUOTATION_KIND,
 QUOTATION_STATUS,
 errMsg,
 fmt,
@@ -74,18 +76,24 @@ export function QuotationPrintDoc({
       <div dir="rtl" style={{ fontFamily: "'IBM Plex Sans Arabic', sans-serif" }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
           <h2 style={{ fontSize: 22, fontWeight: 700, color: "#0b2447", margin: 0 }}>
-            عرض سعر رقم {q.serial} — مراجعة {q.revision}
+            {q.kind === "preliminary" ? "عرض سعر مبدئي" : "عرض سعر"} رقم {q.serial} — مراجعة {q.revision}
           </h2>
           <div style={{ fontSize: 13, color: "#444" }}>
             التاريخ: {fmtDate(q.createdAt)}
           </div>
         </div>
+        {q.kind === "preliminary" && (
+          <div style={{ marginTop: 6, fontSize: 13, fontWeight: 700, color: "#92400e" }}>
+            عرض سعر مبدئي — تقديري غير ملزم ولا يُعدّ فاتورة ضريبية
+          </div>
+        )}
         <div style={{ height: 3, background: "#c9a227", margin: "10px 0 16px" }} />
         <table style={{ width: "100%", fontSize: 14, marginBottom: 14 }}>
           <tbody>
             <tr>
               <td style={{ padding: "3px 0", width: "50%" }}>
                 <b>العميل:</b> {q.clientName}
+                {q.branchName ? ` — فرع: ${q.branchName}` : ""}
               </td>
               <td style={{ padding: "3px 0" }}>
                 <b>الجوال:</b> <span dir="ltr">{q.clientPhone}</span>
@@ -93,12 +101,28 @@ export function QuotationPrintDoc({
             </tr>
             <tr>
               <td style={{ padding: "3px 0" }}>
-                <b>المشروع:</b> {q.projectSerial} — {q.projectType}
+                <b>المشروع:</b> {q.projectSerial}
+                {q.projectType ? ` — ${q.projectType}` : ""}
               </td>
               <td style={{ padding: "3px 0" }}>
                 <b>الرقم الضريبي للشركة:</b> {settings.taxNumber || "—"}
               </td>
             </tr>
+            <tr>
+              <td style={{ padding: "3px 0" }}>
+                <b>الرقم الضريبي للعميل:</b> {q.clientTaxNumber || "—"}
+              </td>
+              <td style={{ padding: "3px 0" }}>
+                <b>السجل التجاري للعميل:</b> {q.clientCrNumber || "—"}
+              </td>
+            </tr>
+            {q.branchAddress && (
+              <tr>
+                <td style={{ padding: "3px 0" }} colSpan={2}>
+                  <b>عنوان الفرع:</b> {q.branchAddress}
+                </td>
+              </tr>
+            )}
           </tbody>
         </table>
         <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13.5 }}>
@@ -151,7 +175,9 @@ export function QuotationPrintDoc({
                 </tr>
               )}
               <tr style={{ background: "#0b2447", color: "#fff", fontWeight: 700 }}>
-                <td style={{ padding: "7px 6px" }}>الإجمالي المستحق</td>
+                <td style={{ padding: "7px 6px" }}>
+                  الإجمالي المستحق{q.kind === "preliminary" ? " (تقديري)" : ""}
+                </td>
                 <td style={{ padding: "7px 6px", textAlign: "left" }}>
                   {fmt(q.netTotal)} {settings.currency}
                 </td>
@@ -179,11 +205,14 @@ export function Quotations() {
     queryFn: () => api.listProjects({ token }),
   });
   const [editor, setEditor] = useState<
-    | { mode: "create"; projectId: number }
+    | { mode: "create"; projectId: number; kind: "assigned" | "preliminary" }
     | { mode: "edit"; row: QuotationRow }
     | null
   >(null);
+  const [kindMenu, setKindMenu] = useState(false);
+  const [convertFor, setConvertFor] = useState<QuotationRow | null>(null);
   const [newProjectId, setNewProjectId] = useState(0);
+  const [kindFilter, setKindFilter] = useState<"all" | "assigned" | "preliminary">("all");
   const [clientReply, setClientReply] = useState<QuotationRow | null>(null);
   const [confirmDel, setConfirmDel] = useState<QuotationRow | null>(null);
   const qc = useQueryClient();
@@ -194,6 +223,13 @@ export function Quotations() {
   const revise = useMutation({
     mutationFn: async (id: number) => await api.createQuotationRevision({ token, id }),
     onSuccess: () => void qc.invalidateQueries(),
+  });
+  const convert = useMutation({
+    mutationFn: async (id: number) => await api.convertQuotationToFull({ token, id }),
+    onSuccess: () => {
+      void qc.invalidateQueries();
+      setConvertFor(null);
+    },
   });
   const del = useMutation({
     mutationFn: async (id: number) => await api.deleteQuotation({ token, id }),
@@ -212,6 +248,18 @@ export function Quotations() {
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="text-lg font-bold">عروض الأسعار</h2>
+        <div className="flex items-center gap-2">
+          <select
+            className={`${inputCls} w-auto`}
+            value={kindFilter}
+            onChange={(e) => setKindFilter(e.target.value as "all" | "assigned" | "preliminary")}
+            aria-label="فلتر نوع عرض السعر"
+          >
+            <option value="all">كل العروض</option>
+            <option value="assigned">عروض كاملة (مسندة)</option>
+            <option value="preliminary">عروض مبدئية</option>
+          </select>
+        </div>
         {canQuotes && (
           <div className="flex items-center gap-2">
             <select
@@ -224,17 +272,47 @@ export function Quotations() {
               <option value={0}>اختر مشروعًا قُبلت معاينته…</option>
               {acceptedProjects.map((p) => (
                 <option key={p.id} value={p.id}>
-                  {p.serial} — {p.clientName} ({p.type})
+                  {p.serial} — {p.clientName}
+                  {p.type ? ` (${p.type})` : ""}
                 </option>
               ))}
             </select>
-            <Btn
-              variant="gold"
-              disabled={!newProjectId}
-              onClick={() => setEditor({ mode: "create", projectId: newProjectId })}
-            >
-              <Plus size={16} /> عرض سعر جديد
-            </Btn>
+            <div className="relative">
+              <Btn
+                variant="gold"
+                disabled={!newProjectId}
+                onClick={() => setKindMenu((v) => !v)}
+                ariaLabel="خيارات عرض سعر جديد"
+              >
+                <Plus size={16} /> عرض سعر جديد <ChevronDown size={15} />
+              </Btn>
+              {kindMenu && (
+                <div className="absolute left-0 z-20 mt-1 w-64 overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-lg">
+                  <button
+                    type="button"
+                    className="block w-full px-4 py-2.5 text-right text-sm hover:bg-[var(--surface-alt)]"
+                    onClick={() => {
+                      setKindMenu(false);
+                      setEditor({ mode: "create", projectId: newProjectId, kind: "assigned" });
+                    }}
+                  >
+                    <span className="block font-bold">عمل عرض سعر وإسناده للفنيين</span>
+                    <span className="block text-xs text-[var(--dim)]">عرض كامل — يمر بدورة الاعتماد والفاتورة والقيود</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="block w-full border-t border-[var(--border)] px-4 py-2.5 text-right text-sm hover:bg-[var(--surface-alt)]"
+                    onClick={() => {
+                      setKindMenu(false);
+                      setEditor({ mode: "create", projectId: newProjectId, kind: "preliminary" });
+                    }}
+                  >
+                    <span className="block font-bold">عمل عرض سعر مبدئي</span>
+                    <span className="block text-xs text-[var(--dim)]">لا يتحول إلى فاتورة ولا ينشئ قيودًا — يُحوَّل لعرض كامل لاحقًا بنفس الرقم</span>
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         )}
       </div>
@@ -245,7 +323,9 @@ export function Quotations() {
         <EmptyState text="لا توجد عروض أسعار بعد — تُنشأ بعد قبول معاينة الموقع" />
       )}
       <div className="space-y-3">
-        {q.data?.quotations.map((row) => {
+        {q.data?.quotations
+          .filter((row) => kindFilter === "all" || (row.kind ?? "assigned") === kindFilter)
+          .map((row) => {
           const st = QUOTATION_STATUS[row.status] ?? QUOTATION_STATUS.draft;
           return (
             <article
@@ -257,13 +337,19 @@ export function Quotations() {
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="font-mono font-bold">{row.serial}</span>
                     <Badge tone="bg-[var(--gold-soft)] text-[#7a5c00]">مراجعة {row.revision}</Badge>
+                    {(() => {
+                      const k = QUOTATION_KIND[row.kind ?? "assigned"] ?? QUOTATION_KIND.assigned;
+                      return <Badge tone={k.tone}>{k.label}</Badge>;
+                    })()}
                     {row.supersededBy !== null && (
                       <Badge tone="bg-zinc-300 text-zinc-800">استُبدلت بمراجعة أحدث</Badge>
                     )}
                     {st && <Badge tone={st.tone}>{st.label}</Badge>}
                   </div>
                   <div className="mt-1 text-sm text-[var(--dim)]">
-                    {row.clientName} — مشروع {row.projectSerial} ({row.projectType}) —{" "}
+                    {row.clientName}
+                    {row.branchName ? ` — فرع: ${row.branchName}` : ""} — مشروع {row.projectSerial}
+                    {row.projectType ? ` (${row.projectType})` : ""} —{" "}
                     {fmtDate(row.createdAt)}
                   </div>
                   <div className="mt-1 text-sm">
@@ -334,6 +420,15 @@ export function Quotations() {
                     </Btn>
                   )}
                   {canQuotes &&
+                    row.kind === "preliminary" &&
+                    (row.status === "draft" ||
+                      row.status === "sent" ||
+                      row.status === "client_accepted") && (
+                      <Btn variant="gold" onClick={() => setConvertFor(row)}>
+                        تحويل إلى عرض سعر كامل
+                      </Btn>
+                    )}
+                  {canQuotes &&
                     row.supersededBy === null &&
                     row.status !== "gm_approved" &&
                     row.status !== "financially_approved" && (
@@ -386,6 +481,12 @@ export function Quotations() {
         <QuotationEditor
           mode={editor.mode}
           projectId={editor.mode === "create" ? editor.projectId : editor.row.projectId}
+          clientId={
+            editor.mode === "create"
+              ? (acceptedProjects.find((p) => p.id === editor.projectId)?.clientId ?? 0)
+              : editor.row.clientId
+          }
+          kind={editor.mode === "create" ? editor.kind : (editor.row.kind ?? "assigned")}
           row={editor.mode === "edit" ? editor.row : null}
           taxRate={settings.taxRate}
           onClose={() => setEditor(null)}
@@ -401,6 +502,15 @@ export function Quotations() {
           onCancel={() => setConfirmDel(null)}
           onConfirm={() => del.mutate(confirmDel.id)}
           busy={del.isPending}
+        />
+      )}
+      {convertFor && (
+        <Confirm
+          text={`تحويل عرض السعر المبدئي «${convertFor.serial}» إلى عرض سعر كامل؟ يبقى الرقم نفسه، ويُسجَّل التحويل في سجل التدقيق.`}
+          confirmLabel="تحويل إلى عرض كامل"
+          onCancel={() => setConvertFor(null)}
+          onConfirm={() => convert.mutate(convertFor.id)}
+          busy={convert.isPending}
         />
       )}
     </div>
@@ -419,12 +529,16 @@ type LineDraft = {
 function QuotationEditor({
   mode,
   projectId,
+  clientId,
+  kind,
   row,
   taxRate,
   onClose,
 }: {
   mode: "create" | "edit";
   projectId: number;
+  clientId: number;
+  kind: string;
   row: QuotationRow | null;
   taxRate: number;
   onClose: () => void;
@@ -435,6 +549,12 @@ function QuotationEditor({
     queryKey: ["items"],
     queryFn: () => api.listItems({ token }),
   });
+  const branchesQ = useQuery({
+    queryKey: ["branches", clientId],
+    queryFn: () => api.listBranches({ token, clientId }),
+    enabled: clientId > 0,
+  });
+  const [branchId, setBranchId] = useState<number | null>(row?.branchId ?? null);
   const catalog: CatalogItem[] = itemsQ.data?.items ?? [];
   const [lines, setLines] = useState<LineDraft[]>(
     row
@@ -482,6 +602,7 @@ function QuotationEditor({
     mutationFn: async () => {
       const payload = {
         token,
+        branchId,
         items: lines.map((l) => ({
           itemId: l.itemId,
           name: l.name.trim(),
@@ -496,7 +617,11 @@ function QuotationEditor({
       };
       return mode === "edit" && row
         ? await api.updateQuotation({ ...payload, id: row.id })
-        : await api.createQuotation({ ...payload, projectId });
+        : await api.createQuotation({
+            ...payload,
+            projectId,
+            kind: kind === "preliminary" ? "preliminary" : "assigned",
+          });
     },
     onSuccess: () => {
       void qc.invalidateQueries();
@@ -529,11 +654,40 @@ function QuotationEditor({
 
   return (
     <Modal
-      title={mode === "edit" ? `تعديل عرض السعر ${row?.serial}` : "عرض سعر جديد"}
+      title={
+        mode === "edit"
+          ? `تعديل عرض السعر ${row?.serial}`
+          : kind === "preliminary"
+            ? "عرض سعر مبدئي جديد"
+            : "عرض سعر جديد"
+      }
       onClose={onClose}
       wide
     >
       <form onSubmit={submit} className="space-y-4">
+        {kind === "preliminary" && (
+          <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm dark:bg-amber-950">
+            <b>عرض سعر مبدئي</b> — لا يتحول إلى فاتورة ولا ينشئ قيودًا
+            يومية. يمكن تحويله لاحقًا إلى عرض سعر كامل من شاشة عروض
+            الأسعار مع بقاء الرقم نفسه.
+          </div>
+        )}
+        <Field label="الفرع (اختياري — بدونه يُستخدم عنوان العميل)">
+          <select
+            className={inputCls}
+            value={branchId ?? 0}
+            onChange={(e) => setBranchId(Number(e.target.value) || null)}
+            aria-label="الفرع"
+          >
+            <option value={0}>— عنوان العميل —</option>
+            {(branchesQ.data?.branches ?? []).map((b) => (
+              <option key={b.id} value={b.id}>
+                {b.name}
+                {b.address ? ` — ${b.address}` : b.city ? ` — ${b.city}` : ""}
+              </option>
+            ))}
+          </select>
+        </Field>
         <div className="space-y-2">
           {lines.map((l, idx) => (
             <div
@@ -709,6 +863,11 @@ export function Approval() {
       denied.report(e);
     },
   });
+  const convert = useMutation({
+    mutationFn: async (id: number) => await api.convertQuotationToFull({ token, id }),
+    onSuccess: () => void qc.invalidateQueries(),
+    onError: (e) => setError(errMsg(e)),
+  });
   if (q.isLoading) return <LoadingBox />;
   if (q.isError) return <ErrorBox message={errMsg(q.error)} />;
   const pending = (q.data?.quotations ?? []).filter((x) => x.status === "client_accepted");
@@ -718,6 +877,7 @@ export function Approval() {
   return (
     <div className="space-y-5">
       <h2 className="text-lg font-bold">التعميد — اعتماد المدير العام الإلكتروني</h2>
+      {error && <ErrorBox message={error} />}
       {pending.length === 0 && (
         <EmptyState text="لا توجد عروض بانتظار التعميد — تظهر هنا العروض التي قبلها العملاء" />
       )}
@@ -728,7 +888,8 @@ export function Approval() {
               <div>
                 <div className="font-mono font-bold">{row.serial}</div>
                 <div className="mt-1 text-sm text-[var(--dim)]">
-                  {row.clientName} — مشروع {row.projectSerial} ({row.projectType})
+                  {row.clientName} — مشروع {row.projectSerial}
+                  {row.projectType ? ` (${row.projectType})` : ""}
                 </div>
                 <div className="mt-1">
                   الإجمالي: <b className="text-lg">{fmt(row.total)}</b>
@@ -739,23 +900,40 @@ export function Approval() {
                   البنود: {row.items.map((i) => `${i.name} ×${i.qty}`).join("، ")}
                 </div>
               </div>
-              <div className="flex gap-2">
-                <Btn
-                  variant="danger"
-                  onClick={() => {
-                    setRejectFor(row);
-                    setError("");
-                  }}
-                >
-                  <XCircle size={15} /> رفض
-                </Btn>
-                <Btn
-                  variant="gold"
-                  onClick={() => decide.mutate({ id: row.id, decision: "approved", reason: "" })}
-                  disabled={decide.isPending}
-                >
-                  <CheckCircle2 size={15} /> اعتماد وتعميد إلكتروني
-                </Btn>
+              <div className="flex flex-wrap items-center gap-2">
+                {row.kind === "preliminary" ? (
+                  <>
+                    <span className="text-sm font-bold text-amber-700 dark:text-amber-300">
+                      عرض سعر مبدئي — لا يُعمَّد قبل تحويله إلى عرض سعر كامل
+                    </span>
+                    <Btn
+                      variant="gold"
+                      onClick={() => convert.mutate(row.id)}
+                      disabled={convert.isPending}
+                    >
+                      تحويل إلى عرض سعر كامل
+                    </Btn>
+                  </>
+                ) : (
+                  <>
+                    <Btn
+                      variant="danger"
+                      onClick={() => {
+                        setRejectFor(row);
+                        setError("");
+                      }}
+                    >
+                      <XCircle size={15} /> رفض
+                    </Btn>
+                    <Btn
+                      variant="gold"
+                      onClick={() => decide.mutate({ id: row.id, decision: "approved", reason: "" })}
+                      disabled={decide.isPending}
+                    >
+                      <CheckCircle2 size={15} /> اعتماد وتعميد إلكتروني
+                    </Btn>
+                  </>
+                )}
               </div>
             </div>
           </article>

@@ -47,6 +47,13 @@ const ACTION_SCREENS = {
   createClient: ["projects", "clients"],
   updateClient: ["projects", "clients", "finance_approval", "accounts"],
   deleteClient: ["projects", "clients"],
+  // v001.004: الفروع بنفس صلاحية إدارة العملاء (لا صلاحية جديدة)؛
+  // التحويل لمبدئي/كامل بنفس صلاحية عروض الأسعار.
+  listBranches: ["projects", "clients"],
+  createBranch: ["projects", "clients"],
+  updateBranch: ["projects", "clients"],
+  deleteBranch: ["projects", "clients"],
+  convertQuotationToFull: ["quotations"],
   listProjects: ["projects", "quotations", "dashboard"],
   createProject: ["projects"],
   updateProject: ["projects"],

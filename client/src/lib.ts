@@ -6,7 +6,7 @@ export type SessionUser = ApiResponse<typeof api, "me">["user"];
 export type Session = { token: string; user: SessionUser };
 
 // إصدار النظام — يُعرض في الشريط الجانبي، ويُحدَّث مع كل تعديل على النظام.
-export const APP_VERSION = "001.003";
+export const APP_VERSION = "001.004";
 
 export type ScreenKey =
   | "dashboard"
@@ -89,6 +89,11 @@ export const PROJECT_STATUS: Record<string, { label: string; tone: string }> = {
   cancelled: { label: "ملغي", tone: "bg-zinc-300 text-zinc-800" },
 };
 
+export const QUOTATION_KIND: Record<string, { label: string; tone: string }> = {
+  assigned: { label: "عرض سعر مسند للفنيين", tone: "bg-sky-200 text-sky-900" },
+  preliminary: { label: "عرض سعر مبدئي", tone: "bg-amber-200 text-amber-900" },
+};
+
 export const QUOTATION_STATUS: Record<string, { label: string; tone: string }> = {
   draft: { label: "مسودة", tone: "bg-slate-200 text-slate-800" },
   sent: { label: "مُرسل للعميل", tone: "bg-sky-200 text-sky-900" },
@@ -112,6 +117,12 @@ export const AUDIT_ACTION_LABELS: Record<string, string> = {
   create_client: "إنشاء عميل",
   update_client: "تعديل عميل",
   delete_client: "حذف عميل",
+  delete_client_denied: "محاولة حذف عميل مرفوضة",
+  create_branch: "إنشاء فرع عميل",
+  update_branch: "تعديل فرع عميل",
+  delete_branch: "حذف فرع عميل",
+  delete_branch_denied: "محاولة حذف فرع مرتبط مرفوضة",
+  quotation_convert_preliminary_to_assigned: "تحويل عرض سعر مبدئي إلى عرض سعر كامل",
   create_rep: "إنشاء مندوب",
   update_rep: "تعديل مندوب",
   delete_rep: "حذف مندوب",

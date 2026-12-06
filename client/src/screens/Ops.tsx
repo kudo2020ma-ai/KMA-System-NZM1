@@ -394,6 +394,7 @@ export function Contracts() {
   const [createOpen, setCreateOpen] = useState(false);
   const [quotationId, setQuotationId] = useState(0);
   const [repId, setRepId] = useState(0);
+  const [branchId, setBranchId] = useState(0);
   const [type, setType] = useState<string>("عقود صيانة");
   const [city, setCity] = useState("");
   const [district, setDistrict] = useState("");
@@ -443,6 +444,7 @@ export function Contracts() {
         district: district.trim(),
         street: street.trim(),
         crNumber: crNumber.trim(),
+        branchId: branchId || null,
         ...(startDateHijri.trim()
           ? { startDateHijri: startDateHijri.trim() }
           : {}),
@@ -457,6 +459,7 @@ export function Contracts() {
       setError("");
       setQuotationId(0);
       setRepId(0);
+      setBranchId(0);
       setCity("");
       setDistrict("");
       setStreet("");
@@ -473,6 +476,14 @@ export function Contracts() {
   );
   const selectedQuote = eligible.find((x) => x.id === quotationId);
   const selectedRep = repsQ.data?.reps.find((r) => r.id === repId);
+  // v001.004 (ق-003): فروع عميل العرض المختار — اختيار الفرع يملأ حقول
+  // العنوان من الفرع (ويمكن تعديلها بعدها)؛ وبدونه يُستخدم عنوان العميل.
+  const branchesQ = useQuery({
+    queryKey: ["branches", selectedQuote?.clientId ?? 0],
+    queryFn: () => api.listBranches({ token, clientId: selectedQuote?.clientId ?? 0 }),
+    enabled: !!selectedQuote?.clientId,
+  });
+  const selectedBranch = branchesQ.data?.branches.find((b) => b.id === branchId);
   const defaultTemplate =
     templatesQ.data?.templates.find((t) => t.isDefault) ?? null;
 
@@ -493,6 +504,7 @@ export function Contracts() {
   const openCreate = () => {
     setQuotationId(0);
     setRepId(0);
+    setBranchId(0);
     setCity("");
     setDistrict("");
     setStreet("");
@@ -522,6 +534,7 @@ export function Contracts() {
       type,
       title: formTitle,
       clientName: selectedQuote.clientName,
+      branchName: selectedBranch?.name || undefined,
       clientTaxNumber: client?.taxNumber || undefined,
       clientCrNumber: crNumber.trim() || undefined,
       clientPhone: client?.phone || undefined,
@@ -554,6 +567,7 @@ export function Contracts() {
       type: c.type,
       title: c.title,
       clientName: c.clientName,
+      branchName: c.branchName || undefined,
       clientTaxNumber: client?.taxNumber || undefined,
       clientCrNumber: c.crNumber || undefined,
       clientPhone: client?.phone || undefined,
@@ -826,7 +840,14 @@ export function Contracts() {
                               <div className="text-[11px] text-[var(--dim)]">أُنشئ تلقائيًا</div>
                             )}
                           </td>
-                          <td className="px-3 py-2.5 font-medium">{c.clientName}</td>
+                          <td className="px-3 py-2.5 font-medium">
+                            {c.clientName}
+                            {c.branchName ? (
+                              <div className="text-xs font-normal text-[var(--dim)]">
+                                فرع: {c.branchName}
+                              </div>
+                            ) : null}
+                          </td>
                           <td className="px-3 py-2.5">{c.type}</td>
                           <td className="whitespace-nowrap px-3 py-2.5" dir="ltr">
                             {c.startDateHijri ? formatHijriDisplay(c.startDateHijri) : "—"}
@@ -944,6 +965,33 @@ export function Contracts() {
                 ))}
               </select>
             </Field>
+            {selectedQuote && (
+              <Field label="الفرع (اختياري — بدونه يُستخدم عنوان العميل)">
+                <select
+                  className={inputCls}
+                  value={branchId}
+                  onChange={(e) => {
+                    const id = Number(e.target.value);
+                    setBranchId(id);
+                    const b = branchesQ.data?.branches.find((x) => x.id === id);
+                    if (b) {
+                      if (b.city) setCity(b.city);
+                      if (b.district) setDistrict(b.district);
+                      if (b.street) setStreet(b.street);
+                    }
+                  }}
+                  aria-label="الفرع"
+                >
+                  <option value={0}>— عنوان العميل —</option>
+                  {(branchesQ.data?.branches ?? []).map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.name}
+                      {b.address ? ` — ${b.address}` : ""}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+            )}
             <Field label="نوع العقد">
               <select {...FIELDS.createContract.type} className={inputCls} value={type} onChange={(e) => setType(e.target.value)} aria-label="نوع العقد">
                 {CONTRACT_TYPES.map((t) => (

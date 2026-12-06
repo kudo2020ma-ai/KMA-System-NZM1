@@ -293,7 +293,8 @@ export function FinanceApproval() {
                     </Badge>
                   </div>
                   <div className="mt-1 text-sm text-[var(--dim)]">
-                    {inv.clientName} — مشروع {inv.projectSerial} ({inv.projectType}) — عرض {inv.quotationSerial} {inv.revision} — {fmtDate(inv.createdAt)}
+                    {inv.clientName} — مشروع {inv.projectSerial}
+                    {inv.projectType ? ` (${inv.projectType})` : ""} — عرض {inv.quotationSerial} {inv.revision} — {fmtDate(inv.createdAt)}
                   </div>
                   <div className="mt-1 text-sm">
                     الإجمالي: <b>{fmt(inv.total)}</b> — مدفوع: {fmt(inv.paid)} — متبقي:{" "}
@@ -438,12 +439,31 @@ export function InvoicePrintDoc({ inv, settings }: { inv: InvoiceRow; settings: 
             </tr>
             <tr>
               <td style={{ padding: "3px 0" }}>
-                <b>المشروع:</b> {inv.projectSerial} — {inv.projectType}
+                <b>المشروع:</b> {inv.projectSerial}
+                {inv.projectType ? ` — ${inv.projectType}` : ""}
               </td>
               <td style={{ padding: "3px 0" }}>
                 <b>عرض السعر:</b> {inv.quotationSerial} — مراجعة {inv.revision}
               </td>
             </tr>
+            <tr>
+              <td style={{ padding: "3px 0" }}>
+                <b>الرقم الضريبي للعميل:</b> {inv.clientTaxNumber || "—"}
+              </td>
+              <td style={{ padding: "3px 0" }}>
+                <b>السجل التجاري للعميل:</b> {inv.clientCrNumber || "—"}
+              </td>
+            </tr>
+            {inv.branchName && (
+              <tr>
+                <td style={{ padding: "3px 0" }}>
+                  <b>الفرع:</b> {inv.branchName}
+                </td>
+                <td style={{ padding: "3px 0" }}>
+                  <b>عنوان الفرع:</b> {inv.branchAddress || "—"}
+                </td>
+              </tr>
+            )}
           </tbody>
         </table>
         <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13.5 }}>

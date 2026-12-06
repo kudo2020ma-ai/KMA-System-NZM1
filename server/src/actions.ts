@@ -224,6 +224,8 @@ async function ensureSeed(ctx: Ctx, db: DB) {
   await ensureClientsSchema(db);
   await ensureContractsSchema(db);
   await ensureProjectsSchema(db);
+  await ensureBranchesSchema(db);
+  await ensureQuotationKindSchema(db);
 }
 
 /** The account "1" is always the active system admin with full permissions. */
@@ -532,6 +534,74 @@ async function ensureProjectsSchema(db: DB) {
     ALTER TABLE mrg_projects ADD COLUMN IF NOT EXISTS no_assignment BOOLEAN NOT NULL DEFAULT FALSE`);
 }
 
+/** v001.004 (ق-003/E-07): جدول فروع العملاء + عمودا branch_id على العروض والعقود + الفرع ولقطة عنوانه على الفواتير. Idempotent. */
+async function ensureBranchesSchema(db: DB) {
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS mrg_client_branches (
+      id SERIAL PRIMARY KEY,
+      client_id INTEGER NOT NULL REFERENCES mrg_clients(id) ON DELETE CASCADE,
+      name TEXT NOT NULL DEFAULT '',
+      city TEXT NOT NULL DEFAULT '',
+      district TEXT NOT NULL DEFAULT '',
+      street TEXT NOT NULL DEFAULT '',
+      building_number TEXT NOT NULL DEFAULT '',
+      sub_number TEXT NOT NULL DEFAULT '',
+      postal_code TEXT NOT NULL DEFAULT '',
+      address TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )`);
+  await db.execute(sql`
+    CREATE INDEX IF NOT EXISTS idx_mrg_client_branches_client ON mrg_client_branches (client_id)`);
+  // E-07: بلا اسمين متماثلين لعميل واحد.
+  await db.execute(sql`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_mrg_client_branches_client_name ON mrg_client_branches (client_id, name)`);
+  await db.execute(sql`
+    ALTER TABLE mrg_quotations ADD COLUMN IF NOT EXISTS branch_id INTEGER`);
+  await db.execute(sql`
+    ALTER TABLE mrg_contracts ADD COLUMN IF NOT EXISTS branch_id INTEGER`);
+  await db.execute(sql`
+    ALTER TABLE mrg_invoices ADD COLUMN IF NOT EXISTS branch_id INTEGER`);
+  await db.execute(sql`
+    ALTER TABLE mrg_invoices ADD COLUMN IF NOT EXISTS branch_name TEXT NOT NULL DEFAULT ''`);
+  await db.execute(sql`
+    ALTER TABLE mrg_invoices ADD COLUMN IF NOT EXISTS branch_address TEXT NOT NULL DEFAULT ''`);
+}
+
+/** v001.004 (ق-001): عمود kind على mrg_quotations + قيد نوع صريح. Idempotent. */
+async function ensureQuotationKindSchema(db: DB) {
+  await db.execute(sql`
+    ALTER TABLE mrg_quotations ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'assigned'`);
+  await db.execute(sql`
+    DO $$
+    BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'mrg_quotations_kind_check') THEN
+        ALTER TABLE mrg_quotations ADD CONSTRAINT mrg_quotations_kind_check CHECK (kind IN ('assigned', 'preliminary'));
+      END IF;
+    END $$`);
+}
+
+/**
+ * يتحقق أن الفرع موجود ويتبع العميل المحدد (لعرض سعر أو عقد).
+ * يعيد صف الفرع أو null عندما لا يُمرَّر branchId.
+ */
+async function getBranchForClient(
+  db: DB,
+  branchId: number | null | undefined,
+  clientId: number,
+) {
+  if (!branchId) return null;
+  const rows = await db
+    .select()
+    .from(schema.clientBranches)
+    .where(eq(schema.clientBranches.id, branchId));
+  const branch = rows[0];
+  if (!branch) throw new Error("الفرع غير موجود");
+  if (branch.clientId !== clientId) {
+    throw new Error("الفرع المختار لا يتبع عميل هذا المشروع");
+  }
+  return branch;
+}
+
 /**
  * (إعادة) توليد زيارات عقد: تحذف زياراته التي ما زالت 'scheduled' فقط
  * (المُشعَر بها أو المسندة أو المنجزة تبقى)، ثم تُدرج التواريخ المحسوبة
@@ -797,6 +867,23 @@ async function postJournal(
 ) {
   const accountRows = await db.select().from(schema.accounts);
   const nameByCode = new Map(accountRows.map((a) => [a.code, a.name]));
+  // E-09: لا قيد غير متوازن إطلاقاً — مجموع المدين = مجموع الدائن
+  // (بعد round2؛ السطور الصفرية تُتجاهل كما قبل).
+  const totalDebit = round2(
+    opts.lines
+      .filter((l) => l.debit !== 0 || l.credit !== 0)
+      .reduce((s, l) => s + l.debit, 0),
+  );
+  const totalCredit = round2(
+    opts.lines
+      .filter((l) => l.debit !== 0 || l.credit !== 0)
+      .reduce((s, l) => s + l.credit, 0),
+  );
+  if (totalDebit !== totalCredit) {
+    throw new Error(
+      `قيد يومية غير متوازن — مدين ${totalDebit} ≠ دائن ${totalCredit}: ${opts.description}`,
+    );
+  }
   for (const line of opts.lines) {
     if (line.debit === 0 && line.credit === 0) continue;
     await db.insert(schema.journalEntries).values({
@@ -1409,15 +1496,248 @@ export const Actions = {
       const db = ctx.db;
       const caller = await getAuth(ctx, args.token);
       requireAnyPerm(caller, ["projects", "clients"]);
+      await ensureBranchesSchema(db);
       const linked = await db
         .select()
         .from(schema.projects)
         .where(eq(schema.projects.clientId, args.id));
       if (linked.length > 0) {
+        await audit(db, caller.id, caller.username, "delete_client_denied", `محاولة حذف عميل لديه مشاريع مسجلة رقم ${args.id}`);
         throw new Error("لا يمكن حذف عميل لديه مشاريع مسجلة");
+      }
+      // E-07: فحص الفروع صراحةً بدل الاعتماد على ON DELETE CASCADE وحده —
+      // العميل ذو الفروع لا يُحذف قبل حذف فروعه (وإلا حُذفت بصمت).
+      const branches = await db
+        .select()
+        .from(schema.clientBranches)
+        .where(eq(schema.clientBranches.clientId, args.id));
+      if (branches.length > 0) {
+        await audit(db, caller.id, caller.username, "delete_client_denied", `محاولة حذف عميل لديه فروع مسجلة رقم ${args.id}`);
+        throw new Error("لا يمكن حذف عميل لديه فروع مسجلة — احذف الفروع أولًا");
       }
       await db.delete(schema.clients).where(eq(schema.clients.id, args.id));
       await audit(db, caller.id, caller.username, "delete_client", `حذف عميل رقم ${args.id}`);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  // -------------------------------------------------------------- client branches (فروع العملاء — v001.004، ق-003)
+  // الفرع يختلف عن العميل الأب بالعنوان فقط؛ الرقم الضريبي والسجل
+  // التجاري يُعرضان من العميل الأب ولا يُخزنان على الفرع. إضافة الفرع
+  // بنفس صلاحية إدارة العملاء الحالية (لا صلاحية جديدة).
+  listBranches: defineAction({
+    description: "Lists a client's branches with the parent client's tax/CR numbers (inherited, read-only).",
+    request: z.object({ token: tokenField, clientId: z.number().int().positive() }),
+    response: z.object({
+      branches: z.array(
+        z.object({
+          id: z.number(),
+          clientId: z.number(),
+          name: z.string(),
+          city: z.string(),
+          district: z.string(),
+          street: z.string(),
+          buildingNumber: z.string(),
+          subNumber: z.string(),
+          postalCode: z.string(),
+          address: z.string(),
+          taxNumber: z.string(),
+          crNumber: z.string(),
+          createdAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["projects", "clients"]);
+      await ensureBranchesSchema(db);
+      const clientRows = await db
+        .select()
+        .from(schema.clients)
+        .where(eq(schema.clients.id, args.clientId));
+      const client = clientRows[0];
+      if (!client) throw new Error("العميل غير موجود");
+      const rows = await db
+        .select()
+        .from(schema.clientBranches)
+        .where(eq(schema.clientBranches.clientId, args.clientId))
+        .orderBy(asc(schema.clientBranches.name));
+      return {
+        branches: rows.map((b) => ({
+          id: b.id,
+          clientId: b.clientId,
+          name: b.name,
+          city: b.city,
+          district: b.district,
+          street: b.street,
+          buildingNumber: b.buildingNumber,
+          subNumber: b.subNumber,
+          postalCode: b.postalCode,
+          address: b.address,
+          taxNumber: client.taxNumber,
+          crNumber: client.crNumber,
+          createdAt: b.createdAt.toISOString(),
+        })),
+      };
+    },
+  }),
+
+  createBranch: defineAction({
+    description: "Adds a branch to a client (name + address only; tax/CR inherited from the parent client).",
+    request: z.object({
+      token: tokenField,
+      clientId: z.number().int().positive(),
+      name: z.string().trim().min(1).max(160),
+      city: z.string().max(80).default(""),
+      district: z.string().max(80).default(""),
+      street: z.string().max(120).default(""),
+      buildingNumber: z.string().max(20).default(""),
+      subNumber: z.string().max(20).default(""),
+      postalCode: z.string().max(20).default(""),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["projects", "clients"]);
+      await ensureBranchesSchema(db);
+      const clientRows = await db
+        .select()
+        .from(schema.clients)
+        .where(eq(schema.clients.id, args.clientId));
+      if (!clientRows[0]) throw new Error("العميل غير موجود");
+      // E-07: قيد UNIQUE(client_id, name) — بلا اسمين متماثلين لعميل واحد.
+      const clash = await db
+        .select()
+        .from(schema.clientBranches)
+        .where(
+          and(
+            eq(schema.clientBranches.clientId, args.clientId),
+            eq(schema.clientBranches.name, args.name),
+          ),
+        );
+      if (clash[0]) throw new Error("يوجد فرع بهذا الاسم لهذا العميل");
+      let inserted;
+      try {
+        inserted = await db
+          .insert(schema.clientBranches)
+          .values({
+            clientId: args.clientId,
+            name: args.name,
+            city: args.city,
+            district: args.district,
+            street: args.street,
+            buildingNumber: args.buildingNumber,
+            subNumber: args.subNumber,
+            postalCode: args.postalCode,
+            address: composeAddress([args.city, args.district, args.street, args.buildingNumber]),
+          })
+          .returning({ id: schema.clientBranches.id });
+      } catch (e) {
+        if (e instanceof Error && e.message.includes("duplicate key")) {
+          throw new Error("يوجد فرع بهذا الاسم لهذا العميل");
+        }
+        throw e;
+      }
+      const row = inserted[0];
+      if (!row) throw new Error("تعذّر إنشاء الفرع");
+      await audit(db, caller.id, caller.username, "create_branch", `فرع جديد «${args.name}» للعميل ${clientRows[0].name}`);
+      ctx.invalidateQueries();
+      return { id: row.id };
+    },
+  }),
+
+  updateBranch: defineAction({
+    description: "Edits a client's branch (name + address only).",
+    request: z.object({
+      token: tokenField,
+      id: z.number().int().positive(),
+      name: z.string().trim().min(1).max(160),
+      city: z.string().max(80).default(""),
+      district: z.string().max(80).default(""),
+      street: z.string().max(120).default(""),
+      buildingNumber: z.string().max(20).default(""),
+      subNumber: z.string().max(20).default(""),
+      postalCode: z.string().max(20).default(""),
+    }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["projects", "clients"]);
+      await ensureBranchesSchema(db);
+      const rows = await db
+        .select()
+        .from(schema.clientBranches)
+        .where(eq(schema.clientBranches.id, args.id));
+      if (!rows[0]) throw new Error("الفرع غير موجود");
+      // E-07: قيد UNIQUE(client_id, name) عند إعادة التسمية أيضاً.
+      const clash = await db
+        .select()
+        .from(schema.clientBranches)
+        .where(
+          and(
+            eq(schema.clientBranches.clientId, rows[0].clientId),
+            eq(schema.clientBranches.name, args.name),
+          ),
+        );
+      if (clash.some((b) => b.id !== args.id)) {
+        throw new Error("يوجد فرع بهذا الاسم لهذا العميل");
+      }
+      await db
+        .update(schema.clientBranches)
+        .set({
+          name: args.name,
+          city: args.city,
+          district: args.district,
+          street: args.street,
+          buildingNumber: args.buildingNumber,
+          subNumber: args.subNumber,
+          postalCode: args.postalCode,
+          address: composeAddress([args.city, args.district, args.street, args.buildingNumber]),
+        })
+        .where(eq(schema.clientBranches.id, args.id));
+      await audit(db, caller.id, caller.username, "update_branch", `تعديل فرع: ${args.name}`);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  deleteBranch: defineAction({
+    description: "Deletes a branch only when no quotation or contract references it (delete protection).",
+    request: z.object({ token: tokenField, id: z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["projects", "clients"]);
+      await ensureBranchesSchema(db);
+      await ensureQuotationKindSchema(db);
+      const rows = await db
+        .select()
+        .from(schema.clientBranches)
+        .where(eq(schema.clientBranches.id, args.id));
+      const branch = rows[0];
+      if (!branch) throw new Error("الفرع غير موجود");
+      const [linkedQuotes, linkedContracts, linkedInvoices] = await Promise.all([
+        db.select().from(schema.quotations).where(eq(schema.quotations.branchId, args.id)),
+        db.select().from(schema.contracts).where(eq(schema.contracts.branchId, args.id)),
+        db.select().from(schema.invoices).where(eq(schema.invoices.branchId, args.id)),
+      ]);
+      if (linkedQuotes.length > 0 || linkedContracts.length > 0 || linkedInvoices.length > 0) {
+        await audit(
+          db,
+          caller.id,
+          caller.username,
+          "delete_branch_denied",
+          `محاولة حذف فرع مرتبط بعروض أسعار أو عقود أو فواتير «${branch.name}» رقم ${args.id}`,
+        );
+        throw new Error("لا يمكن حذف فرع مرتبط بعروض أسعار أو عقود أو فواتير");
+      }
+      await db.delete(schema.clientBranches).where(eq(schema.clientBranches.id, args.id));
+      await audit(db, caller.id, caller.username, "delete_branch", `حذف فرع «${branch.name}» رقم ${args.id}`);
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -1865,7 +2185,9 @@ export const Actions = {
     request: z.object({
       token: tokenField,
       clientId: z.number().int().positive(),
-      type: z.string().trim().min(1).max(120),
+      // v001.004 (ق-002): نوع العمل اختياري الآن — أُخفي من نافذة المشروع،
+      // والخادم يقبل type فارغًا؛ عمودا type وaddress والبيانات القديمة باقية.
+      type: z.string().trim().max(120).default(""),
       address: z.string().max(300).default(""),
       description: z.string().max(1000).default(""),
       serial: z.string().trim().max(30).optional(),
@@ -1921,8 +2243,11 @@ export const Actions = {
     request: z.object({
       token: tokenField,
       id: z.number().int().positive(),
-      type: z.string().trim().min(1).max(120),
-      address: z.string().max(300).default(""),
+      // v001.004 (ق-002): نوع العمل اختياري — يقبل فارغًا.
+      // D-2 (إصلاح 001.004): الحقلان optional بلا .default("") — حذفُهما من
+      // الطلب يُبقي القيمتين القديمتين بدل مسحهما بـ"".
+      type: z.string().trim().max(120).optional(),
+      address: z.string().max(300).optional(),
       description: z.string().max(1000).default(""),
       serial: z.string().trim().min(1).max(30),
     }),
@@ -1944,14 +2269,17 @@ export const Actions = {
           .where(eq(schema.projects.serial, args.serial));
         if (used[0]) throw new Error("رقم المشروع مستخدم مسبقًا — الأرقام لا تتكرر");
       }
+      // D-2: لا تُضبط type/address إلا عند وجودهما صراحةً في الطلب —
+      // حذفهما يحفظ القيمتين القديمتين (لا "" فوقهما).
+      const patch: { type?: string; address?: string; description: string; serial: string } = {
+        description: args.description,
+        serial: args.serial,
+      };
+      if (args.type !== undefined) patch.type = args.type;
+      if (args.address !== undefined) patch.address = args.address;
       await db
         .update(schema.projects)
-        .set({
-          type: args.type,
-          address: args.address,
-          description: args.description,
-          serial: args.serial,
-        })
+        .set(patch)
         .where(eq(schema.projects.id, args.id));
       await audit(db, caller.id, caller.username, "update_project", `تعديل مشروع ${args.serial}`);
       ctx.invalidateQueries();
@@ -2065,7 +2393,9 @@ export const Actions = {
           db,
           [techId],
           "مهمة جديدة",
-          `مشروع ${project.serial} — العميل: ${client?.name ?? ""} (${client?.phone ?? ""}) — العنوان: ${project.address || client?.address || ""} — العمل المطلوب: ${project.type}${project.description ? ` — ${project.description}` : ""}`,
+          // E-06: العنوان يرجع لعنوان العميل عند فراغ عنوان المشروع،
+          // و«العمل المطلوب» يُحذف من النص عند فراغ النوع (بلا شرطة يتيمة).
+          `مشروع ${project.serial} — العميل: ${client?.name ?? ""} (${client?.phone ?? ""}) — العنوان: ${project.address || client?.address || ""}${project.type ? ` — العمل المطلوب: ${project.type}` : ""}${project.description ? ` — ${project.description}` : ""}`,
         );
         assigned += 1;
       }
@@ -2749,6 +3079,14 @@ export const Actions = {
           clientId: z.number(),
           clientName: z.string(),
           clientPhone: z.string(),
+          // E-07: الرقم الضريبي والسجل للعميل الأب (للطباعة دائماً).
+          clientTaxNumber: z.string(),
+          clientCrNumber: z.string(),
+          // v001.004 (ق-001/ق-003): نوع العرض والفرع.
+          kind: z.string(),
+          branchId: z.number().nullable(),
+          branchName: z.string(),
+          branchAddress: z.string(),
           status: z.string(),
           taxRate: z.number(),
           subtotal: z.number(),
@@ -2792,17 +3130,21 @@ export const Actions = {
         "reports",
         "accounts",
       ]);
+      await ensureQuotationKindSchema(db);
+      await ensureBranchesSchema(db);
       const quoteRows = await db
         .select()
         .from(schema.quotations)
         .orderBy(desc(schema.quotations.id));
       const projectRows = await db.select().from(schema.projects);
       const clientRows = await db.select().from(schema.clients);
+      const branchRows = await db.select().from(schema.clientBranches);
       const itemRows = await db.select().from(schema.quotationItems);
       const disbRows = await db.select().from(schema.disbursements);
       const returnRows = await db.select().from(schema.materialReturns);
       const projectById = new Map(projectRows.map((p) => [p.id, p]));
       const clientById = new Map(clientRows.map((c) => [c.id, c]));
+      const branchById = new Map(branchRows.map((b) => [b.id, b]));
       return {
         quotations: quoteRows.map((q) => {
           const project = projectById.get(q.projectId);
@@ -2840,6 +3182,12 @@ export const Actions = {
             clientId: project?.clientId ?? 0,
             clientName: client?.name ?? "—",
             clientPhone: client?.phone ?? "",
+            clientTaxNumber: client?.taxNumber ?? "",
+            clientCrNumber: client?.crNumber ?? "",
+            kind: q.kind ?? "assigned",
+            branchId: q.branchId ?? null,
+            branchName: q.branchId ? (branchById.get(q.branchId)?.name ?? "") : "",
+            branchAddress: q.branchId ? (branchById.get(q.branchId)?.address ?? "") : "",
             status: q.status,
             taxRate: q.taxRate,
             subtotal: q.subtotal,
@@ -2868,6 +3216,11 @@ export const Actions = {
     request: z.object({
       token: tokenField,
       projectId: z.number().int().positive(),
+      // v001.004 (ق-001): نوع العرض — 'assigned' (يُسند للفنيين، الافتراضي)
+      // أو 'preliminary' (مبدئي: لا يتحول لفاتورة ولا ينشئ قيودًا يومية).
+      kind: z.enum(["assigned", "preliminary"]).default("assigned"),
+      // v001.004 (ق-003): الفرع (اختياري؛ بدونه يُستخدم عنوان العميل).
+      branchId: z.number().int().positive().nullable().default(null),
       items: z
         .array(
           z.object({
@@ -2891,6 +3244,8 @@ export const Actions = {
       const caller = await getAuth(ctx, args.token);
       requirePerm(caller, "quotations");
       await ensureProjectsSchema(db);
+      await ensureQuotationKindSchema(db);
+      await ensureBranchesSchema(db);
       const projectRows = await db
         .select()
         .from(schema.projects)
@@ -2900,6 +3255,8 @@ export const Actions = {
       if (project.status !== "inspection_accepted" && !project.noAssignment) {
         throw new Error("يُنشأ عرض السعر بعد قبول معاينة الموقع من مدير المشاريع");
       }
+      // الفرع — إن اختير — يجب أن يتبع عميل هذا المشروع.
+      await getBranchForClient(db, args.branchId, project.clientId);
       const settingsRows = await db
         .select()
         .from(schema.settings)
@@ -2924,6 +3281,8 @@ export const Actions = {
           serial,
           revision: "R1",
           projectId: args.projectId,
+          kind: args.kind,
+          branchId: args.branchId,
           status: "draft",
           taxRate,
           subtotal,
@@ -2948,7 +3307,7 @@ export const Actions = {
           unitPrice: item.unitPrice,
         });
       }
-      await audit(db, caller.id, caller.username, "create_quotation", `عرض سعر جديد ${serial} للمشروع ${project.serial} — الإجمالي ${total}`);
+      await audit(db, caller.id, caller.username, "create_quotation", args.kind === "preliminary" ? `عرض سعر مبدئي جديد ${serial} للمشروع ${project.serial} — الإجمالي ${total}` : `عرض سعر جديد ${serial} للمشروع ${project.serial} — الإجمالي ${total}`);
       ctx.invalidateQueries();
       return { id: row.id, serial };
     },
@@ -2959,6 +3318,9 @@ export const Actions = {
     request: z.object({
       token: tokenField,
       id: z.number().int().positive(),
+      // v001.004 (ق-003): تغيير الفرع في المسودة (النوع لا يُغيَّر هنا —
+      // التحويل لمبدئي/كامل بأكشن convertQuotationToFull المستقل).
+      branchId: z.number().int().positive().nullable().optional(),
       items: z
         .array(
           z.object({
@@ -2990,6 +3352,13 @@ export const Actions = {
       if (quotation.status !== "draft") {
         throw new Error("لا يمكن تعديل عرض سعر بعد إرساله");
       }
+      if (args.branchId !== undefined) {
+        const projectRows = await db
+          .select()
+          .from(schema.projects)
+          .where(eq(schema.projects.id, quotation.projectId));
+        await getBranchForClient(db, args.branchId, projectRows[0]?.clientId ?? 0);
+      }
       const subtotal = round2(
         args.items.reduce((s, i) => s + i.qty * i.unitPrice, 0),
       );
@@ -3014,6 +3383,7 @@ export const Actions = {
       await db
         .update(schema.quotations)
         .set({
+          ...(args.branchId !== undefined ? { branchId: args.branchId } : {}),
           subtotal,
           maintenanceIncluded: args.maintenanceIncluded,
           maintenanceType: args.maintenanceIncluded ? args.maintenanceType : "",
@@ -3071,6 +3441,10 @@ export const Actions = {
           serial,
           revision,
           projectId: source.projectId,
+          // v001.004/E-02: المراجعة ترث نوع العرض وفرعه من مصدرها صراحةً —
+          // مراجعة المبدئي تبقى مبدئية، ومراجعة الكامل تبقى كاملة.
+          kind: source.kind,
+          branchId: source.branchId ?? null,
           status: "draft",
           taxRate,
           subtotal: source.subtotal,
@@ -3112,6 +3486,50 @@ export const Actions = {
       );
       ctx.invalidateQueries();
       return { id: row.id, serial, revision };
+    },
+  }),
+
+  convertQuotationToFull: defineAction({
+    description:
+      "Converts a preliminary quotation into a full (assigned) quotation: same serial, only the kind changes; logged in the audit trail.",
+    request: z.object({ token: tokenField, id: z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "quotations");
+      await ensureQuotationKindSchema(db);
+      const rows = await db
+        .select()
+        .from(schema.quotations)
+        .where(eq(schema.quotations.id, args.id));
+      const quotation = rows[0];
+      if (!quotation) throw new Error("عرض السعر غير موجود");
+      if ((quotation.kind ?? "assigned") !== "preliminary") {
+        throw new Error("هذا العرض ليس مبدئيًا — التحويل للعروض المبدئية فقط");
+      }
+      // E-05: النافذة المسموحة (draft / sent / client_accepted) فقط؛
+      // أحادي الاتجاه (لا تحويل assigned → preliminary أبداً)؛ بلا أثر مالي.
+      if (
+        quotation.status !== "draft" &&
+        quotation.status !== "sent" &&
+        quotation.status !== "client_accepted"
+      ) {
+        throw new Error("تحويل العرض المبدئي مسموح من المسودة أو المُرسل أو المقبول من العميل فقط");
+      }
+      await db
+        .update(schema.quotations)
+        .set({ kind: "assigned", updatedAt: new Date() })
+        .where(eq(schema.quotations.id, args.id));
+      await audit(
+        db,
+        caller.id,
+        caller.username,
+        "quotation_convert_preliminary_to_assigned",
+        `تحويل عرض السعر المبدئي ${quotation.serial} إلى عرض سعر كامل — بقي الرقم نفسه`,
+      );
+      ctx.invalidateQueries();
+      return { ok: true as const };
     },
   }),
 
@@ -3233,6 +3651,7 @@ export const Actions = {
       const db = ctx.db;
       const caller = await getAuth(ctx, args.token);
       requirePerm(caller, "approval");
+      await ensureQuotationKindSchema(db);
       // Role guard (server-side, independent of stored permissions): only the
       // GM or the system admin may approve/reject — a projects manager whose
       // stored permissions still contain "approval" is rejected here, so the
@@ -3253,6 +3672,11 @@ export const Actions = {
       if (!quotation) throw new Error("عرض السعر غير موجود");
       if (quotation.status !== "client_accepted") {
         throw new Error("التعميد يكون على عرض قبله العميل فقط");
+      }
+      // v001.004 (ق-001): العرض المبدئي لا يُعمَّد ولا ينشئ عقدًا — يُحوَّل
+      // إلى عرض سعر كامل أولًا (بنفس الرقم) من شاشة عروض الأسعار.
+      if ((quotation.kind ?? "assigned") === "preliminary") {
+        throw new Error("العرض المبدئي لا يُعمَّد — حوّله إلى عرض سعر كامل أولًا من شاشة عروض الأسعار");
       }
       if (args.decision === "rejected" && !args.reason.trim()) {
         throw new Error("اكتب سبب رفض التعميد");
@@ -3297,7 +3721,7 @@ export const Actions = {
                 serial,
                 quotationId: args.id,
                 projectId: quotation.projectId,
-                type: "عقد صيانة",
+                type: "عقود صيانة",
                 title: `عقد صيانة ${quotation.maintenanceType || ""} — ${clientRows[0]?.name ?? ""} (${quotation.maintenanceMonths} شهر)`,
                 status: "لم يبدأ",
                 autoCreated: true,
@@ -3419,6 +3843,7 @@ export const Actions = {
       const db = ctx.db;
       const caller = await getAuth(ctx, args.token);
       requirePerm(caller, "disbursement");
+      await ensureQuotationKindSchema(db);
       const quoteRows = await db
         .select()
         .from(schema.quotations)
@@ -3427,6 +3852,10 @@ export const Actions = {
       if (!quotation) throw new Error("عرض السعر غير موجود");
       if (quotation.status !== "gm_approved") {
         throw new Error("صرف المواد يكون بعد تعميد المدير العام وقبل الاعتماد المالي");
+      }
+      // E-01 (دفاعي): المبدئي لا يُصرف له — حتى لو تسرّب تعميد.
+      if ((quotation.kind ?? "assigned") === "preliminary") {
+        throw new Error("لا صرف مواد لعرض سعر مبدئي — حوّله إلى عرض سعر كامل أولًا");
       }
       const itemRows = await db
         .select()
@@ -3613,6 +4042,9 @@ export const Actions = {
           district: z.string(),
           street: z.string(),
           crNumber: z.string(),
+          // v001.004 (ق-003): الفرع الذي صدر له العقد.
+          branchId: z.number().nullable(),
+          branchName: z.string(),
           status: z.string(),
           startDateHijri: z.string(),
           endDateHijri: z.string(),
@@ -3633,6 +4065,7 @@ export const Actions = {
       await ensureRepsSchema(db);
       await ensureVisitsSchema(db);
       await ensureContractsSchema(db);
+      await ensureBranchesSchema(db);
       const contractRows = await db
         .select()
         .from(schema.contracts)
@@ -3640,11 +4073,13 @@ export const Actions = {
       const quoteRows = await db.select().from(schema.quotations);
       const projectRows = await db.select().from(schema.projects);
       const clientRows = await db.select().from(schema.clients);
+      const branchRows = await db.select().from(schema.clientBranches);
       const repRows = await db.select().from(schema.reps);
       const visitRows = await db.select().from(schema.visits);
       const quoteById = new Map(quoteRows.map((q) => [q.id, q]));
       const projectById = new Map(projectRows.map((p) => [p.id, p]));
       const clientById = new Map(clientRows.map((c) => [c.id, c]));
+      const branchById = new Map(branchRows.map((b) => [b.id, b]));
       const repById = new Map(repRows.map((r) => [r.id, r]));
       return {
         contracts: contractRows.map((c) => {
@@ -3668,6 +4103,8 @@ export const Actions = {
             district: c.district,
             street: c.street,
             crNumber: c.crNumber,
+            branchId: c.branchId ?? null,
+            branchName: c.branchId ? (branchById.get(c.branchId)?.name ?? "") : "",
             status: mapContractStatus(c.status),
             startDateHijri: c.startDateHijri,
             endDateHijri: c.endDateHijri,
@@ -3696,6 +4133,9 @@ export const Actions = {
       district: z.string().max(80).default(""),
       street: z.string().max(120).default(""),
       crNumber: z.string().max(40).default(""),
+      // v001.004 (ق-003): الفرع (اختياري؛ عند اختياره بلا عنوان مدخل
+      // يُستخدم عنوان الفرع، وبدونه يُستخدم عنوان العميل/المدخل).
+      branchId: z.number().int().positive().nullable().default(null),
       startDateHijri: z.string().max(20).optional(),
       endDateHijri: z.string().max(20).optional(),
     }),
@@ -3707,6 +4147,8 @@ export const Actions = {
       await ensureRepsSchema(db);
       await ensureVisitsSchema(db);
       await ensureContractsSchema(db);
+      await ensureBranchesSchema(db);
+      await ensureQuotationKindSchema(db);
       const quoteRows = await db
         .select()
         .from(schema.quotations)
@@ -3715,6 +4157,27 @@ export const Actions = {
       if (!quotation) throw new Error("عرض السعر غير موجود");
       if (quotation.status !== "gm_approved" && quotation.status !== "financially_approved") {
         throw new Error("تجهيز العقود يكون للعروض المعمّدة فقط");
+      }
+      // E-01 (دفاعي): لا عقد من عرض مبدئي.
+      if ((quotation.kind ?? "assigned") === "preliminary") {
+        throw new Error("لا يُجهَّز عقد من عرض سعر مبدئي — حوّله إلى عرض سعر كامل أولًا");
+      }
+      // الفرع — إن اختير — يجب أن يتبع عميل مشروع العرض، وعنوانه يملأ
+      // حقول العنوان الفارغة.
+      let branchCity = args.city;
+      let branchDistrict = args.district;
+      let branchStreet = args.street;
+      if (args.branchId) {
+        const projectRows = await db
+          .select()
+          .from(schema.projects)
+          .where(eq(schema.projects.id, quotation.projectId));
+        const branch = await getBranchForClient(db, args.branchId, projectRows[0]?.clientId ?? 0);
+        if (branch) {
+          if (!branchCity.trim()) branchCity = branch.city;
+          if (!branchDistrict.trim()) branchDistrict = branch.district;
+          if (!branchStreet.trim()) branchStreet = branch.street;
+        }
       }
       const dates = validateContractDates(
         args.startDateHijri,
@@ -3730,10 +4193,11 @@ export const Actions = {
       // رقم العقد الجديد س-{حرف المندوب}/{سنة هجرية}/{تسلسل}، مع إعادة
       // المحاولة حتى 3 مرات عند تعارض الرقم الفريد.
       // عنوان العقد (ملاحظة 2): إن لم يُدخل عنوان يُركَّب من المدينة والحي والشارع.
+      // v001.004: حقول العنوان هنا هي حقول الفرع بعد ملء الفارغ منها.
       const title =
         args.title.trim().length > 0
           ? args.title
-          : composeAddress([args.city, args.district, args.street]);
+          : composeAddress([branchCity, branchDistrict, branchStreet]);
       let inserted: { id: number }[] | undefined;
       let serial = "";
       let lastError: unknown = null;
@@ -3749,10 +4213,11 @@ export const Actions = {
               repId: rep.id,
               type: args.type,
               title,
-              city: args.city,
-              district: args.district,
-              street: args.street,
+              city: branchCity,
+              district: branchDistrict,
+              street: branchStreet,
               crNumber: args.crNumber,
+              branchId: args.branchId,
               status: "لم يبدأ",
               autoCreated: false,
               startDateHijri: dates.startDateHijri,
@@ -4733,6 +5198,10 @@ export const Actions = {
           serial,
           revision: "R1",
           projectId: project.id,
+          // E-02: عرض الزيارة عرض تشغيلي كامل صراحةً (لا ضمنياً)،
+          // ويرث فرع عقد الزيارة إن وُجد.
+          kind: "assigned",
+          branchId: contract?.branchId ?? null,
           status: "draft",
           taxRate: 15,
           subtotal: 0,
@@ -4807,6 +5276,8 @@ export const Actions = {
       const db = ctx.db;
       const caller = await getAuth(ctx, args.token);
       requirePerm(caller, "finance_approval");
+      await ensureQuotationKindSchema(db);
+      await ensureBranchesSchema(db);
       const quoteRows = await db
         .select()
         .from(schema.quotations)
@@ -4815,6 +5286,11 @@ export const Actions = {
       if (!quotation) throw new Error("عرض السعر غير موجود");
       if (quotation.status !== "gm_approved") {
         throw new Error("الاعتماد المالي يكون بعد تعميد المدير العام");
+      }
+      // v001.004 (ق-001): دفاع إضافي — العرض المبدئي لا يصل هنا أصلًا
+      // (التعميد محظور عليه)، لكن إن وصل فلا فاتورة ولا قيود يومية له.
+      if ((quotation.kind ?? "assigned") === "preliminary") {
+        throw new Error("العرض المبدئي لا يُعتمد ماليًا ولا تُصدر له فاتورة — حوّله إلى عرض سعر كامل أولًا");
       }
       const lines = await db
         .select()
@@ -4851,6 +5327,20 @@ export const Actions = {
         .from(schema.invoices)
         .where(eq(schema.invoices.quotationId, args.quotationId));
       if (!existingInvoice[0] && project) {
+        // E-07: لقطة الفرع على الفاتورة (الاسم والعنوان وقت الإصدار) —
+        // تعديل الفرع لاحقاً لا يغيّر فاتورة صادرة.
+        let branchName = "";
+        let branchAddress = "";
+        if (quotation.branchId) {
+          const bRows = await db
+            .select()
+            .from(schema.clientBranches)
+            .where(eq(schema.clientBranches.id, quotation.branchId));
+          if (bRows[0]) {
+            branchName = bRows[0].name;
+            branchAddress = bRows[0].address;
+          }
+        }
         invoiceSerial = await nextSerial(db, "INV", "INV", async (s) => {
           const used = await db
             .select()
@@ -4865,6 +5355,9 @@ export const Actions = {
             quotationId: args.quotationId,
             projectId: quotation.projectId,
             clientId: project.clientId,
+            branchId: quotation.branchId ?? null,
+            branchName,
+            branchAddress,
             subtotal: quotation.subtotal,
             maintenanceAmount: quotation.maintenanceAmount,
             taxRate: quotation.taxRate,
@@ -4916,11 +5409,25 @@ export const Actions = {
       const db = ctx.db;
       const caller = await getAuth(ctx, args.token);
       requireAnyPerm(caller, ["finance_approval", "accounts"]);
+      await ensureQuotationKindSchema(db);
       const clientRows = await db
         .select()
         .from(schema.clients)
         .where(eq(schema.clients.id, args.clientId));
       if (!clientRows[0]) throw new Error("العميل غير موجود");
+      // E-03: أي ربط بعرض مبدئي مرفوض (سداداً كان أو مقدمة) — المبدئي
+      // لا مديونية له ولا فاتورة.
+      if (args.quotationId) {
+        const qRows = await db
+          .select()
+          .from(schema.quotations)
+          .where(eq(schema.quotations.id, args.quotationId));
+        const linkedQuote = qRows[0];
+        if (!linkedQuote) throw new Error("عرض السعر غير موجود");
+        if ((linkedQuote.kind ?? "assigned") === "preliminary") {
+          throw new Error("لا تُسجَّل دفعات على عرض سعر مبدئي — حوّله إلى عرض سعر كامل أولًا");
+        }
+      }
       // Resolve the linked invoice (explicit, or via the quotation).
       let invoice: typeof schema.invoices.$inferSelect | undefined;
       if (args.invoiceId) {
@@ -4939,6 +5446,12 @@ export const Actions = {
           .from(schema.invoices)
           .where(eq(schema.invoices.quotationId, args.quotationId));
         invoice = invRows[0];
+      }
+      // E-03: السداد بلا فاتورة محلولة مرفوض — سقف المتبقي كان يُتجاوز
+      // كلياً عند غياب الفاتورة، والقيد كان يرحّل بلا مديونية مقابلة.
+      // (الدفعة المقدَّمة advance بلا فاتورة مسموحة كما في التصميم — P-04.)
+      if (args.kind === "settlement" && !invoice) {
+        throw new Error("لا سداد بلا فاتورة — الدفعة المقدَّمة (advance) هي المسموحة قبل الفوترة");
       }
       if (args.kind === "settlement" && invoice) {
         const linked = await db
@@ -5264,6 +5777,12 @@ export const Actions = {
           clientId: z.number(),
           clientName: z.string(),
           clientPhone: z.string(),
+          // E-07: الرقم الضريبي والسجل للعميل الأب + الفرع ولقطة عنوانه.
+          clientTaxNumber: z.string(),
+          clientCrNumber: z.string(),
+          branchId: z.number().nullable(),
+          branchName: z.string(),
+          branchAddress: z.string(),
           subtotal: z.number(),
           maintenanceAmount: z.number(),
           taxRate: z.number(),
@@ -5289,6 +5808,7 @@ export const Actions = {
       const db = ctx.db;
       const caller = await getAuth(ctx, args.token);
       requireAnyPerm(caller, ["finance_approval", "accounts", "reports"]);
+      await ensureBranchesSchema(db);
       const invoiceRows = await db
         .select()
         .from(schema.invoices)
@@ -5323,6 +5843,11 @@ export const Actions = {
             clientId: inv.clientId,
             clientName: client?.name ?? "—",
             clientPhone: client?.phone ?? "",
+            clientTaxNumber: client?.taxNumber ?? "",
+            clientCrNumber: client?.crNumber ?? "",
+            branchId: inv.branchId ?? null,
+            branchName: inv.branchName || "",
+            branchAddress: inv.branchAddress || "",
             subtotal: inv.subtotal,
             maintenanceAmount: inv.maintenanceAmount,
             taxRate: inv.taxRate,
@@ -5593,10 +6118,12 @@ export const Actions = {
         .from(schema.clients)
         .orderBy(asc(schema.clients.name));
       const projectRows = await db.select().from(schema.projects);
-      const quoteRows = await db
-        .select()
-        .from(schema.quotations)
-        .where(eq(schema.quotations.status, "financially_approved"));
+      const quoteRows = (
+        await db
+          .select()
+          .from(schema.quotations)
+          .where(eq(schema.quotations.status, "financially_approved"))
+      ).filter((q) => (q.kind ?? "assigned") === "assigned"); // E-04 دفاع في العمق: المبدئي لا يصل هنا أصلاً
       const itemRows = await db.select().from(schema.quotationItems);
       const returnRows = await db.select().from(schema.materialReturns);
       const paymentRows = await db.select().from(schema.payments);
@@ -5696,8 +6223,13 @@ export const Actions = {
           .select()
           .from(schema.quotations)
           .where(eq(schema.quotations.status, "financially_approved"))
-      ).filter((q) => projectIds.has(q.projectId));
+      )
+        .filter((q) => projectIds.has(q.projectId))
+        .filter((q) => (q.kind ?? "assigned") === "assigned"); // E-04 دفاع في العمق
       const quoteById = new Map(quoteRows.map((q) => [q.id, q]));
+      // E-07/ج-7: اسم الفرع في وصف سطر الفاتورة (تقرير إداري — لا حسابات فرعية).
+      const branchRows = await db.select().from(schema.clientBranches);
+      const branchById = new Map(branchRows.map((b) => [b.id, b]));
       const itemRows = await db.select().from(schema.quotationItems);
       const itemById = new Map(itemRows.map((i) => [i.id, i]));
       const returnRows = (
@@ -5725,9 +6257,10 @@ export const Actions = {
         sortKey: client.createdAt.getTime(),
       });
       for (const q of quoteRows) {
+        const bName = q.branchId ? (branchById.get(q.branchId)?.name ?? "") : "";
         raw.push({
           date: q.updatedAt.toISOString(),
-          description: `عرض سعر معتمد ماليًا ${q.serial}`,
+          description: `عرض سعر معتمد ماليًا ${q.serial}${bName ? ` — فرع: ${bName}` : ""}`,
           debit: q.total,
           credit: 0,
           balance: 0,
@@ -6152,7 +6685,9 @@ export const Actions = {
       }
       const stageOf = (p: (typeof projectRows)[number]): number => {
         const q = latestQuoteByProject.get(p.id);
-        if (q) {
+        // E-04: العرض المبدئي وحده لا يرفع المشروع فوق المرحلة 5 —
+        // يُحسب المشروع من حالته هو (المعاينة المقبولة = 5 كحد أقصى).
+        if (q && (q.kind ?? "assigned") !== "preliminary") {
           switch (q.status) {
             case "draft":
             case "sent":
@@ -6231,7 +6766,7 @@ export const Actions = {
         stageCounts[key] += 1;
       }
       const approvedQuotes = quoteRows.filter(
-        (q) => q.status === "financially_approved",
+        (q) => q.status === "financially_approved" && (q.kind ?? "assigned") === "assigned",
       );
       const itemRows = await db.select().from(schema.quotationItems);
       const returnRows = await db.select().from(schema.materialReturns);
@@ -6250,8 +6785,12 @@ export const Actions = {
         clientsCount: clientRows.length,
         projectsCount: projectRows.length,
         stageCounts,
-        pendingGm: quoteRows.filter((q) => q.status === "client_accepted").length,
-        pendingFinancial: quoteRows.filter((q) => q.status === "gm_approved").length,
+        pendingGm: quoteRows.filter(
+          (q) => q.status === "client_accepted" && (q.kind ?? "assigned") === "assigned",
+        ).length,
+        pendingFinancial: quoteRows.filter(
+          (q) => q.status === "gm_approved" && (q.kind ?? "assigned") === "assigned",
+        ).length,
         quotationsCount: quoteRows.length,
         totalDebts: round2(debts),
         myPendingTasks: assignmentRows.filter(
@@ -6294,6 +6833,9 @@ export const Actions = {
         paidTotal: z.number(),
         remainingTotal: z.number(),
         quotationsTotal: z.number(),
+        // E-04: المبدئي مفصول — quotationsTotal للعروض الكاملة فقط.
+        preliminaryTotal: z.number(),
+        preliminaryCount: z.number(),
       }),
       topClients: z.array(
         z.object({
@@ -6536,7 +7078,21 @@ export const Actions = {
           invoicedTotal,
           paidTotal,
           remainingTotal: round2(invoicedTotal - paidTotal),
-          quotationsTotal: round2(quotations.reduce((s, q) => s + q.total, 0)),
+          // E-04: quotationsTotal = العروض الكاملة (assigned) فقط؛
+          // والمبدئي في حقلين مستقلين.
+          quotationsTotal: round2(
+            quotations
+              .filter((q) => (q.kind ?? "assigned") === "assigned")
+              .reduce((s, q) => s + q.total, 0),
+          ),
+          preliminaryTotal: round2(
+            quotations
+              .filter((q) => (q.kind ?? "assigned") === "preliminary")
+              .reduce((s, q) => s + q.total, 0),
+          ),
+          preliminaryCount: quotations.filter(
+            (q) => (q.kind ?? "assigned") === "preliminary",
+          ).length,
         },
         topClients,
         visitsSummary,

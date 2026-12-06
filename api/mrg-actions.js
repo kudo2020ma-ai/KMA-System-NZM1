@@ -158,6 +158,19 @@ var contractTemplates = import_pg_core.pgTable("mrg_contract_templates", {
   isDefault: import_pg_core.boolean("is_default").notNull().default(false),
   createdAt: ts("created_at")
 });
+var clientBranches = import_pg_core.pgTable("mrg_client_branches", {
+  id: import_pg_core.serial("id").primaryKey(),
+  clientId: import_pg_core.integer("client_id").notNull(),
+  name: import_pg_core.text("name").notNull().default(""),
+  city: import_pg_core.text("city").notNull().default(""),
+  district: import_pg_core.text("district").notNull().default(""),
+  street: import_pg_core.text("street").notNull().default(""),
+  buildingNumber: import_pg_core.text("building_number").notNull().default(""),
+  subNumber: import_pg_core.text("sub_number").notNull().default(""),
+  postalCode: import_pg_core.text("postal_code").notNull().default(""),
+  address: import_pg_core.text("address").notNull().default(""),
+  createdAt: ts("created_at")
+});
 var projects = import_pg_core.pgTable("mrg_projects", {
   id: import_pg_core.serial("id").primaryKey(),
   serial: import_pg_core.text("serial").notNull().unique(),
@@ -209,6 +222,8 @@ var quotations = import_pg_core.pgTable("mrg_quotations", {
   revision: import_pg_core.text("revision").notNull().default("R1"),
   supersededBy: import_pg_core.integer("superseded_by"),
   projectId: import_pg_core.integer("project_id").notNull(),
+  kind: import_pg_core.text("kind").notNull().default("assigned"),
+  branchId: import_pg_core.integer("branch_id"),
   status: import_pg_core.text("status").notNull().default("draft"),
   taxRate: import_pg_core.doublePrecision("tax_rate").notNull().default(15),
   subtotal: import_pg_core.doublePrecision("subtotal").notNull().default(0),
@@ -258,12 +273,13 @@ var contracts = import_pg_core.pgTable("mrg_contracts", {
   quotationId: import_pg_core.integer("quotation_id"),
   projectId: import_pg_core.integer("project_id"),
   repId: import_pg_core.integer("rep_id"),
-  type: import_pg_core.text("type").notNull().default("عقد صيانة"),
+  type: import_pg_core.text("type").notNull().default("عقود صيانة"),
   title: import_pg_core.text("title").notNull().default(""),
   city: import_pg_core.text("city").notNull().default(""),
   district: import_pg_core.text("district").notNull().default(""),
   street: import_pg_core.text("street").notNull().default(""),
   crNumber: import_pg_core.text("cr_number").notNull().default(""),
+  branchId: import_pg_core.integer("branch_id"),
   status: import_pg_core.text("status").notNull().default("prepared"),
   autoCreated: import_pg_core.boolean("auto_created").notNull().default(false),
   startDateHijri: import_pg_core.text("start_date_hijri").notNull().default(""),
@@ -422,6 +438,9 @@ var invoices = import_pg_core.pgTable("mrg_invoices", {
   quotationId: import_pg_core.integer("quotation_id").notNull().unique(),
   projectId: import_pg_core.integer("project_id").notNull(),
   clientId: import_pg_core.integer("client_id").notNull(),
+  branchId: import_pg_core.integer("branch_id"),
+  branchName: import_pg_core.text("branch_name").notNull().default(""),
+  branchAddress: import_pg_core.text("branch_address").notNull().default(""),
   subtotal: import_pg_core.doublePrecision("subtotal").notNull().default(0),
   maintenanceAmount: import_pg_core.doublePrecision("maintenance_amount").notNull().default(0),
   taxRate: import_pg_core.doublePrecision("tax_rate").notNull().default(15),
@@ -802,6 +821,8 @@ async function ensureSeed(ctx, db) {
   await ensureClientsSchema(db);
   await ensureContractsSchema(db);
   await ensureProjectsSchema(db);
+  await ensureBranchesSchema(db);
+  await ensureQuotationKindSchema(db);
 }
 async function enforceAdminIntegrity(db) {
   const rows = await db.select().from(users).where(import_drizzle_orm.eq(users.username, "1"));
@@ -1033,6 +1054,59 @@ async function ensureProjectsSchema(db) {
   await db.execute(import_drizzle_orm.sql`
     ALTER TABLE mrg_projects ADD COLUMN IF NOT EXISTS no_assignment BOOLEAN NOT NULL DEFAULT FALSE`);
 }
+async function ensureBranchesSchema(db) {
+  await db.execute(import_drizzle_orm.sql`
+    CREATE TABLE IF NOT EXISTS mrg_client_branches (
+      id SERIAL PRIMARY KEY,
+      client_id INTEGER NOT NULL REFERENCES mrg_clients(id) ON DELETE CASCADE,
+      name TEXT NOT NULL DEFAULT '',
+      city TEXT NOT NULL DEFAULT '',
+      district TEXT NOT NULL DEFAULT '',
+      street TEXT NOT NULL DEFAULT '',
+      building_number TEXT NOT NULL DEFAULT '',
+      sub_number TEXT NOT NULL DEFAULT '',
+      postal_code TEXT NOT NULL DEFAULT '',
+      address TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )`);
+  await db.execute(import_drizzle_orm.sql`
+    CREATE INDEX IF NOT EXISTS idx_mrg_client_branches_client ON mrg_client_branches (client_id)`);
+  await db.execute(import_drizzle_orm.sql`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_mrg_client_branches_client_name ON mrg_client_branches (client_id, name)`);
+  await db.execute(import_drizzle_orm.sql`
+    ALTER TABLE mrg_quotations ADD COLUMN IF NOT EXISTS branch_id INTEGER`);
+  await db.execute(import_drizzle_orm.sql`
+    ALTER TABLE mrg_contracts ADD COLUMN IF NOT EXISTS branch_id INTEGER`);
+  await db.execute(import_drizzle_orm.sql`
+    ALTER TABLE mrg_invoices ADD COLUMN IF NOT EXISTS branch_id INTEGER`);
+  await db.execute(import_drizzle_orm.sql`
+    ALTER TABLE mrg_invoices ADD COLUMN IF NOT EXISTS branch_name TEXT NOT NULL DEFAULT ''`);
+  await db.execute(import_drizzle_orm.sql`
+    ALTER TABLE mrg_invoices ADD COLUMN IF NOT EXISTS branch_address TEXT NOT NULL DEFAULT ''`);
+}
+async function ensureQuotationKindSchema(db) {
+  await db.execute(import_drizzle_orm.sql`
+    ALTER TABLE mrg_quotations ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'assigned'`);
+  await db.execute(import_drizzle_orm.sql`
+    DO $$
+    BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'mrg_quotations_kind_check') THEN
+        ALTER TABLE mrg_quotations ADD CONSTRAINT mrg_quotations_kind_check CHECK (kind IN ('assigned', 'preliminary'));
+      END IF;
+    END $$`);
+}
+async function getBranchForClient(db, branchId, clientId) {
+  if (!branchId)
+    return null;
+  const rows = await db.select().from(clientBranches).where(import_drizzle_orm.eq(clientBranches.id, branchId));
+  const branch = rows[0];
+  if (!branch)
+    throw new Error("الفرع غير موجود");
+  if (branch.clientId !== clientId) {
+    throw new Error("الفرع المختار لا يتبع عميل هذا المشروع");
+  }
+  return branch;
+}
 async function generateVisitsForContract(db, contractId) {
   const rows = await db.select().from(contracts).where(import_drizzle_orm.eq(contracts.id, contractId));
   const contract = rows[0];
@@ -1188,6 +1262,11 @@ function composeAddress(parts) {
 async function postJournal(db, opts) {
   const accountRows = await db.select().from(accounts);
   const nameByCode = new Map(accountRows.map((a) => [a.code, a.name]));
+  const totalDebit = round2(opts.lines.filter((l) => l.debit !== 0 || l.credit !== 0).reduce((s, l) => s + l.debit, 0));
+  const totalCredit = round2(opts.lines.filter((l) => l.debit !== 0 || l.credit !== 0).reduce((s, l) => s + l.credit, 0));
+  if (totalDebit !== totalCredit) {
+    throw new Error(`قيد يومية غير متوازن — مدين ${totalDebit} ≠ دائن ${totalCredit}: ${opts.description}`);
+  }
   for (const line of opts.lines) {
     if (line.debit === 0 && line.credit === 0)
       continue;
@@ -1718,12 +1797,190 @@ var Actions = {
       const db = ctx.db;
       const caller = await getAuth(ctx, args.token);
       requireAnyPerm(caller, ["projects", "clients"]);
+      await ensureBranchesSchema(db);
       const linked = await db.select().from(projects).where(import_drizzle_orm.eq(projects.clientId, args.id));
       if (linked.length > 0) {
+        await audit(db, caller.id, caller.username, "delete_client_denied", `محاولة حذف عميل لديه مشاريع مسجلة رقم ${args.id}`);
         throw new Error("لا يمكن حذف عميل لديه مشاريع مسجلة");
+      }
+      const branches = await db.select().from(clientBranches).where(import_drizzle_orm.eq(clientBranches.clientId, args.id));
+      if (branches.length > 0) {
+        await audit(db, caller.id, caller.username, "delete_client_denied", `محاولة حذف عميل لديه فروع مسجلة رقم ${args.id}`);
+        throw new Error("لا يمكن حذف عميل لديه فروع مسجلة — احذف الفروع أولًا");
       }
       await db.delete(clients).where(import_drizzle_orm.eq(clients.id, args.id));
       await audit(db, caller.id, caller.username, "delete_client", `حذف عميل رقم ${args.id}`);
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  listBranches: defineAction({
+    description: "Lists a client's branches with the parent client's tax/CR numbers (inherited, read-only).",
+    request: import_zod.z.object({ token: tokenField, clientId: import_zod.z.number().int().positive() }),
+    response: import_zod.z.object({
+      branches: import_zod.z.array(import_zod.z.object({
+        id: import_zod.z.number(),
+        clientId: import_zod.z.number(),
+        name: import_zod.z.string(),
+        city: import_zod.z.string(),
+        district: import_zod.z.string(),
+        street: import_zod.z.string(),
+        buildingNumber: import_zod.z.string(),
+        subNumber: import_zod.z.string(),
+        postalCode: import_zod.z.string(),
+        address: import_zod.z.string(),
+        taxNumber: import_zod.z.string(),
+        crNumber: import_zod.z.string(),
+        createdAt: import_zod.z.string()
+      }))
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["projects", "clients"]);
+      await ensureBranchesSchema(db);
+      const clientRows = await db.select().from(clients).where(import_drizzle_orm.eq(clients.id, args.clientId));
+      const client = clientRows[0];
+      if (!client)
+        throw new Error("العميل غير موجود");
+      const rows = await db.select().from(clientBranches).where(import_drizzle_orm.eq(clientBranches.clientId, args.clientId)).orderBy(import_drizzle_orm.asc(clientBranches.name));
+      return {
+        branches: rows.map((b) => ({
+          id: b.id,
+          clientId: b.clientId,
+          name: b.name,
+          city: b.city,
+          district: b.district,
+          street: b.street,
+          buildingNumber: b.buildingNumber,
+          subNumber: b.subNumber,
+          postalCode: b.postalCode,
+          address: b.address,
+          taxNumber: client.taxNumber,
+          crNumber: client.crNumber,
+          createdAt: b.createdAt.toISOString()
+        }))
+      };
+    }
+  }),
+  createBranch: defineAction({
+    description: "Adds a branch to a client (name + address only; tax/CR inherited from the parent client).",
+    request: import_zod.z.object({
+      token: tokenField,
+      clientId: import_zod.z.number().int().positive(),
+      name: import_zod.z.string().trim().min(1).max(160),
+      city: import_zod.z.string().max(80).default(""),
+      district: import_zod.z.string().max(80).default(""),
+      street: import_zod.z.string().max(120).default(""),
+      buildingNumber: import_zod.z.string().max(20).default(""),
+      subNumber: import_zod.z.string().max(20).default(""),
+      postalCode: import_zod.z.string().max(20).default("")
+    }),
+    response: import_zod.z.object({ id: import_zod.z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["projects", "clients"]);
+      await ensureBranchesSchema(db);
+      const clientRows = await db.select().from(clients).where(import_drizzle_orm.eq(clients.id, args.clientId));
+      if (!clientRows[0])
+        throw new Error("العميل غير موجود");
+      const clash = await db.select().from(clientBranches).where(import_drizzle_orm.and(import_drizzle_orm.eq(clientBranches.clientId, args.clientId), import_drizzle_orm.eq(clientBranches.name, args.name)));
+      if (clash[0])
+        throw new Error("يوجد فرع بهذا الاسم لهذا العميل");
+      let inserted;
+      try {
+        inserted = await db.insert(clientBranches).values({
+          clientId: args.clientId,
+          name: args.name,
+          city: args.city,
+          district: args.district,
+          street: args.street,
+          buildingNumber: args.buildingNumber,
+          subNumber: args.subNumber,
+          postalCode: args.postalCode,
+          address: composeAddress([args.city, args.district, args.street, args.buildingNumber])
+        }).returning({ id: clientBranches.id });
+      } catch (e) {
+        if (e instanceof Error && e.message.includes("duplicate key")) {
+          throw new Error("يوجد فرع بهذا الاسم لهذا العميل");
+        }
+        throw e;
+      }
+      const row = inserted[0];
+      if (!row)
+        throw new Error("تعذّر إنشاء الفرع");
+      await audit(db, caller.id, caller.username, "create_branch", `فرع جديد «${args.name}» للعميل ${clientRows[0].name}`);
+      ctx.invalidateQueries();
+      return { id: row.id };
+    }
+  }),
+  updateBranch: defineAction({
+    description: "Edits a client's branch (name + address only).",
+    request: import_zod.z.object({
+      token: tokenField,
+      id: import_zod.z.number().int().positive(),
+      name: import_zod.z.string().trim().min(1).max(160),
+      city: import_zod.z.string().max(80).default(""),
+      district: import_zod.z.string().max(80).default(""),
+      street: import_zod.z.string().max(120).default(""),
+      buildingNumber: import_zod.z.string().max(20).default(""),
+      subNumber: import_zod.z.string().max(20).default(""),
+      postalCode: import_zod.z.string().max(20).default("")
+    }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["projects", "clients"]);
+      await ensureBranchesSchema(db);
+      const rows = await db.select().from(clientBranches).where(import_drizzle_orm.eq(clientBranches.id, args.id));
+      if (!rows[0])
+        throw new Error("الفرع غير موجود");
+      const clash = await db.select().from(clientBranches).where(import_drizzle_orm.and(import_drizzle_orm.eq(clientBranches.clientId, rows[0].clientId), import_drizzle_orm.eq(clientBranches.name, args.name)));
+      if (clash.some((b) => b.id !== args.id)) {
+        throw new Error("يوجد فرع بهذا الاسم لهذا العميل");
+      }
+      await db.update(clientBranches).set({
+        name: args.name,
+        city: args.city,
+        district: args.district,
+        street: args.street,
+        buildingNumber: args.buildingNumber,
+        subNumber: args.subNumber,
+        postalCode: args.postalCode,
+        address: composeAddress([args.city, args.district, args.street, args.buildingNumber])
+      }).where(import_drizzle_orm.eq(clientBranches.id, args.id));
+      await audit(db, caller.id, caller.username, "update_branch", `تعديل فرع: ${args.name}`);
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  deleteBranch: defineAction({
+    description: "Deletes a branch only when no quotation or contract references it (delete protection).",
+    request: import_zod.z.object({ token: tokenField, id: import_zod.z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requireAnyPerm(caller, ["projects", "clients"]);
+      await ensureBranchesSchema(db);
+      await ensureQuotationKindSchema(db);
+      const rows = await db.select().from(clientBranches).where(import_drizzle_orm.eq(clientBranches.id, args.id));
+      const branch = rows[0];
+      if (!branch)
+        throw new Error("الفرع غير موجود");
+      const [linkedQuotes, linkedContracts, linkedInvoices] = await Promise.all([
+        db.select().from(quotations).where(import_drizzle_orm.eq(quotations.branchId, args.id)),
+        db.select().from(contracts).where(import_drizzle_orm.eq(contracts.branchId, args.id)),
+        db.select().from(invoices).where(import_drizzle_orm.eq(invoices.branchId, args.id))
+      ]);
+      if (linkedQuotes.length > 0 || linkedContracts.length > 0 || linkedInvoices.length > 0) {
+        await audit(db, caller.id, caller.username, "delete_branch_denied", `محاولة حذف فرع مرتبط بعروض أسعار أو عقود أو فواتير «${branch.name}» رقم ${args.id}`);
+        throw new Error("لا يمكن حذف فرع مرتبط بعروض أسعار أو عقود أو فواتير");
+      }
+      await db.delete(clientBranches).where(import_drizzle_orm.eq(clientBranches.id, args.id));
+      await audit(db, caller.id, caller.username, "delete_branch", `حذف فرع «${branch.name}» رقم ${args.id}`);
       ctx.invalidateQueries();
       return { ok: true };
     }
@@ -2101,7 +2358,7 @@ var Actions = {
     request: import_zod.z.object({
       token: tokenField,
       clientId: import_zod.z.number().int().positive(),
-      type: import_zod.z.string().trim().min(1).max(120),
+      type: import_zod.z.string().trim().max(120).default(""),
       address: import_zod.z.string().max(300).default(""),
       description: import_zod.z.string().max(1000).default(""),
       serial: import_zod.z.string().trim().max(30).optional()
@@ -2147,8 +2404,8 @@ var Actions = {
     request: import_zod.z.object({
       token: tokenField,
       id: import_zod.z.number().int().positive(),
-      type: import_zod.z.string().trim().min(1).max(120),
-      address: import_zod.z.string().max(300).default(""),
+      type: import_zod.z.string().trim().max(120).optional(),
+      address: import_zod.z.string().max(300).optional(),
       description: import_zod.z.string().max(1000).default(""),
       serial: import_zod.z.string().trim().min(1).max(30)
     }),
@@ -2166,12 +2423,15 @@ var Actions = {
         if (used[0])
           throw new Error("رقم المشروع مستخدم مسبقًا — الأرقام لا تتكرر");
       }
-      await db.update(projects).set({
-        type: args.type,
-        address: args.address,
+      const patch = {
         description: args.description,
         serial: args.serial
-      }).where(import_drizzle_orm.eq(projects.id, args.id));
+      };
+      if (args.type !== undefined)
+        patch.type = args.type;
+      if (args.address !== undefined)
+        patch.address = args.address;
+      await db.update(projects).set(patch).where(import_drizzle_orm.eq(projects.id, args.id));
       await audit(db, caller.id, caller.username, "update_project", `تعديل مشروع ${args.serial}`);
       ctx.invalidateQueries();
       return { ok: true };
@@ -2254,7 +2514,7 @@ var Actions = {
           projectId: args.projectId,
           technicianId: techId
         });
-        await notifyUsers(db, [techId], "مهمة جديدة", `مشروع ${project.serial} — العميل: ${client?.name ?? ""} (${client?.phone ?? ""}) — العنوان: ${project.address || client?.address || ""} — العمل المطلوب: ${project.type}${project.description ? ` — ${project.description}` : ""}`);
+        await notifyUsers(db, [techId], "مهمة جديدة", `مشروع ${project.serial} — العميل: ${client?.name ?? ""} (${client?.phone ?? ""}) — العنوان: ${project.address || client?.address || ""}${project.type ? ` — العمل المطلوب: ${project.type}` : ""}${project.description ? ` — ${project.description}` : ""}`);
         assigned += 1;
       }
       if (assigned === 0) {
@@ -2784,6 +3044,12 @@ var Actions = {
         clientId: import_zod.z.number(),
         clientName: import_zod.z.string(),
         clientPhone: import_zod.z.string(),
+        clientTaxNumber: import_zod.z.string(),
+        clientCrNumber: import_zod.z.string(),
+        kind: import_zod.z.string(),
+        branchId: import_zod.z.number().nullable(),
+        branchName: import_zod.z.string(),
+        branchAddress: import_zod.z.string(),
         status: import_zod.z.string(),
         taxRate: import_zod.z.number(),
         subtotal: import_zod.z.number(),
@@ -2824,14 +3090,18 @@ var Actions = {
         "reports",
         "accounts"
       ]);
+      await ensureQuotationKindSchema(db);
+      await ensureBranchesSchema(db);
       const quoteRows = await db.select().from(quotations).orderBy(import_drizzle_orm.desc(quotations.id));
       const projectRows = await db.select().from(projects);
       const clientRows = await db.select().from(clients);
+      const branchRows = await db.select().from(clientBranches);
       const itemRows = await db.select().from(quotationItems);
       const disbRows = await db.select().from(disbursements);
       const returnRows = await db.select().from(materialReturns);
       const projectById = new Map(projectRows.map((p) => [p.id, p]));
       const clientById = new Map(clientRows.map((c) => [c.id, c]));
+      const branchById = new Map(branchRows.map((b) => [b.id, b]));
       return {
         quotations: quoteRows.map((q) => {
           const project = projectById.get(q.projectId);
@@ -2858,6 +3128,12 @@ var Actions = {
             clientId: project?.clientId ?? 0,
             clientName: client?.name ?? "—",
             clientPhone: client?.phone ?? "",
+            clientTaxNumber: client?.taxNumber ?? "",
+            clientCrNumber: client?.crNumber ?? "",
+            kind: q.kind ?? "assigned",
+            branchId: q.branchId ?? null,
+            branchName: q.branchId ? branchById.get(q.branchId)?.name ?? "" : "",
+            branchAddress: q.branchId ? branchById.get(q.branchId)?.address ?? "" : "",
             status: q.status,
             taxRate: q.taxRate,
             subtotal: q.subtotal,
@@ -2884,6 +3160,8 @@ var Actions = {
     request: import_zod.z.object({
       token: tokenField,
       projectId: import_zod.z.number().int().positive(),
+      kind: import_zod.z.enum(["assigned", "preliminary"]).default("assigned"),
+      branchId: import_zod.z.number().int().positive().nullable().default(null),
       items: import_zod.z.array(import_zod.z.object({
         itemId: import_zod.z.number().int().positive().nullable().default(null),
         name: import_zod.z.string().trim().min(1).max(200),
@@ -2902,6 +3180,8 @@ var Actions = {
       const caller = await getAuth(ctx, args.token);
       requirePerm(caller, "quotations");
       await ensureProjectsSchema(db);
+      await ensureQuotationKindSchema(db);
+      await ensureBranchesSchema(db);
       const projectRows = await db.select().from(projects).where(import_drizzle_orm.eq(projects.id, args.projectId));
       const project = projectRows[0];
       if (!project)
@@ -2909,6 +3189,7 @@ var Actions = {
       if (project.status !== "inspection_accepted" && !project.noAssignment) {
         throw new Error("يُنشأ عرض السعر بعد قبول معاينة الموقع من مدير المشاريع");
       }
+      await getBranchForClient(db, args.branchId, project.clientId);
       const settingsRows = await db.select().from(settings).where(import_drizzle_orm.eq(settings.id, 1));
       const taxRate = settingsRows[0]?.taxRate ?? 15;
       const subtotal = round2(args.items.reduce((s, i) => s + i.qty * i.unitPrice, 0));
@@ -2923,6 +3204,8 @@ var Actions = {
         serial,
         revision: "R1",
         projectId: args.projectId,
+        kind: args.kind,
+        branchId: args.branchId,
         status: "draft",
         taxRate,
         subtotal,
@@ -2947,7 +3230,7 @@ var Actions = {
           unitPrice: item.unitPrice
         });
       }
-      await audit(db, caller.id, caller.username, "create_quotation", `عرض سعر جديد ${serial} للمشروع ${project.serial} — الإجمالي ${total}`);
+      await audit(db, caller.id, caller.username, "create_quotation", args.kind === "preliminary" ? `عرض سعر مبدئي جديد ${serial} للمشروع ${project.serial} — الإجمالي ${total}` : `عرض سعر جديد ${serial} للمشروع ${project.serial} — الإجمالي ${total}`);
       ctx.invalidateQueries();
       return { id: row.id, serial };
     }
@@ -2957,6 +3240,7 @@ var Actions = {
     request: import_zod.z.object({
       token: tokenField,
       id: import_zod.z.number().int().positive(),
+      branchId: import_zod.z.number().int().positive().nullable().optional(),
       items: import_zod.z.array(import_zod.z.object({
         itemId: import_zod.z.number().int().positive().nullable().default(null),
         name: import_zod.z.string().trim().min(1).max(200),
@@ -2981,6 +3265,10 @@ var Actions = {
       if (quotation.status !== "draft") {
         throw new Error("لا يمكن تعديل عرض سعر بعد إرساله");
       }
+      if (args.branchId !== undefined) {
+        const projectRows = await db.select().from(projects).where(import_drizzle_orm.eq(projects.id, quotation.projectId));
+        await getBranchForClient(db, args.branchId, projectRows[0]?.clientId ?? 0);
+      }
       const subtotal = round2(args.items.reduce((s, i) => s + i.qty * i.unitPrice, 0));
       const maintenanceAmount = args.maintenanceIncluded ? args.maintenanceAmount : 0;
       const taxAmount = round2((subtotal + maintenanceAmount) * (quotation.taxRate / 100));
@@ -2997,6 +3285,7 @@ var Actions = {
         });
       }
       await db.update(quotations).set({
+        ...args.branchId !== undefined ? { branchId: args.branchId } : {},
         subtotal,
         maintenanceIncluded: args.maintenanceIncluded,
         maintenanceType: args.maintenanceIncluded ? args.maintenanceType : "",
@@ -3041,6 +3330,8 @@ var Actions = {
         serial,
         revision,
         projectId: source.projectId,
+        kind: source.kind,
+        branchId: source.branchId ?? null,
         status: "draft",
         taxRate,
         subtotal: source.subtotal,
@@ -3070,6 +3361,31 @@ var Actions = {
       await audit(db, caller.id, caller.username, "quotation_revision", `إصدار مراجعة ${revision} من عرض السعر ${source.serial} ${source.revision} — العرض الجديد ${serial}`);
       ctx.invalidateQueries();
       return { id: row.id, serial, revision };
+    }
+  }),
+  convertQuotationToFull: defineAction({
+    description: "Converts a preliminary quotation into a full (assigned) quotation: same serial, only the kind changes; logged in the audit trail.",
+    request: import_zod.z.object({ token: tokenField, id: import_zod.z.number().int().positive() }),
+    response: okSchema,
+    handler: async (ctx, args) => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "quotations");
+      await ensureQuotationKindSchema(db);
+      const rows = await db.select().from(quotations).where(import_drizzle_orm.eq(quotations.id, args.id));
+      const quotation = rows[0];
+      if (!quotation)
+        throw new Error("عرض السعر غير موجود");
+      if ((quotation.kind ?? "assigned") !== "preliminary") {
+        throw new Error("هذا العرض ليس مبدئيًا — التحويل للعروض المبدئية فقط");
+      }
+      if (quotation.status !== "draft" && quotation.status !== "sent" && quotation.status !== "client_accepted") {
+        throw new Error("تحويل العرض المبدئي مسموح من المسودة أو المُرسل أو المقبول من العميل فقط");
+      }
+      await db.update(quotations).set({ kind: "assigned", updatedAt: new Date }).where(import_drizzle_orm.eq(quotations.id, args.id));
+      await audit(db, caller.id, caller.username, "quotation_convert_preliminary_to_assigned", `تحويل عرض السعر المبدئي ${quotation.serial} إلى عرض سعر كامل — بقي الرقم نفسه`);
+      ctx.invalidateQueries();
+      return { ok: true };
     }
   }),
   deleteQuotation: defineAction({
@@ -3165,6 +3481,7 @@ var Actions = {
       const db = ctx.db;
       const caller = await getAuth(ctx, args.token);
       requirePerm(caller, "approval");
+      await ensureQuotationKindSchema(db);
       if (caller.role !== "gm" && caller.role !== "admin") {
         throw new Error(args.decision === "approved" ? "التعميد الإلكتروني من صلاحيات المدير العام ومدير النظام فقط — سجّل الدخول بحساب المدير العام." : "رفض التعميد من صلاحيات المدير العام ومدير النظام فقط — سجّل الدخول بحساب المدير العام.");
       }
@@ -3174,6 +3491,9 @@ var Actions = {
         throw new Error("عرض السعر غير موجود");
       if (quotation.status !== "client_accepted") {
         throw new Error("التعميد يكون على عرض قبله العميل فقط");
+      }
+      if ((quotation.kind ?? "assigned") === "preliminary") {
+        throw new Error("العرض المبدئي لا يُعمَّد — حوّله إلى عرض سعر كامل أولًا من شاشة عروض الأسعار");
       }
       if (args.decision === "rejected" && !args.reason.trim()) {
         throw new Error("اكتب سبب رفض التعميد");
@@ -3198,7 +3518,7 @@ var Actions = {
               serial,
               quotationId: args.id,
               projectId: quotation.projectId,
-              type: "عقد صيانة",
+              type: "عقود صيانة",
               title: `عقد صيانة ${quotation.maintenanceType || ""} — ${clientRows[0]?.name ?? ""} (${quotation.maintenanceMonths} شهر)`,
               status: "لم يبدأ",
               autoCreated: true,
@@ -3293,12 +3613,16 @@ var Actions = {
       const db = ctx.db;
       const caller = await getAuth(ctx, args.token);
       requirePerm(caller, "disbursement");
+      await ensureQuotationKindSchema(db);
       const quoteRows = await db.select().from(quotations).where(import_drizzle_orm.eq(quotations.id, args.quotationId));
       const quotation = quoteRows[0];
       if (!quotation)
         throw new Error("عرض السعر غير موجود");
       if (quotation.status !== "gm_approved") {
         throw new Error("صرف المواد يكون بعد تعميد المدير العام وقبل الاعتماد المالي");
+      }
+      if ((quotation.kind ?? "assigned") === "preliminary") {
+        throw new Error("لا صرف مواد لعرض سعر مبدئي — حوّله إلى عرض سعر كامل أولًا");
       }
       const itemRows = await db.select().from(quotationItems).where(import_drizzle_orm.eq(quotationItems.id, args.quotationItemId));
       const line = itemRows[0];
@@ -3429,6 +3753,8 @@ var Actions = {
         district: import_zod.z.string(),
         street: import_zod.z.string(),
         crNumber: import_zod.z.string(),
+        branchId: import_zod.z.number().nullable(),
+        branchName: import_zod.z.string(),
         status: import_zod.z.string(),
         startDateHijri: import_zod.z.string(),
         endDateHijri: import_zod.z.string(),
@@ -3448,15 +3774,18 @@ var Actions = {
       await ensureRepsSchema(db);
       await ensureVisitsSchema(db);
       await ensureContractsSchema(db);
+      await ensureBranchesSchema(db);
       const contractRows = await db.select().from(contracts).orderBy(import_drizzle_orm.desc(contracts.id));
       const quoteRows = await db.select().from(quotations);
       const projectRows = await db.select().from(projects);
       const clientRows = await db.select().from(clients);
+      const branchRows = await db.select().from(clientBranches);
       const repRows = await db.select().from(reps);
       const visitRows = await db.select().from(visits);
       const quoteById = new Map(quoteRows.map((q) => [q.id, q]));
       const projectById = new Map(projectRows.map((p) => [p.id, p]));
       const clientById = new Map(clientRows.map((c) => [c.id, c]));
+      const branchById = new Map(branchRows.map((b) => [b.id, b]));
       const repById = new Map(repRows.map((r) => [r.id, r]));
       return {
         contracts: contractRows.map((c) => {
@@ -3478,6 +3807,8 @@ var Actions = {
             district: c.district,
             street: c.street,
             crNumber: c.crNumber,
+            branchId: c.branchId ?? null,
+            branchName: c.branchId ? branchById.get(c.branchId)?.name ?? "" : "",
             status: mapContractStatus(c.status),
             startDateHijri: c.startDateHijri,
             endDateHijri: c.endDateHijri,
@@ -3505,6 +3836,7 @@ var Actions = {
       district: import_zod.z.string().max(80).default(""),
       street: import_zod.z.string().max(120).default(""),
       crNumber: import_zod.z.string().max(40).default(""),
+      branchId: import_zod.z.number().int().positive().nullable().default(null),
       startDateHijri: import_zod.z.string().max(20).optional(),
       endDateHijri: import_zod.z.string().max(20).optional()
     }),
@@ -3516,6 +3848,8 @@ var Actions = {
       await ensureRepsSchema(db);
       await ensureVisitsSchema(db);
       await ensureContractsSchema(db);
+      await ensureBranchesSchema(db);
+      await ensureQuotationKindSchema(db);
       const quoteRows = await db.select().from(quotations).where(import_drizzle_orm.eq(quotations.id, args.quotationId));
       const quotation = quoteRows[0];
       if (!quotation)
@@ -3523,12 +3857,30 @@ var Actions = {
       if (quotation.status !== "gm_approved" && quotation.status !== "financially_approved") {
         throw new Error("تجهيز العقود يكون للعروض المعمّدة فقط");
       }
+      if ((quotation.kind ?? "assigned") === "preliminary") {
+        throw new Error("لا يُجهَّز عقد من عرض سعر مبدئي — حوّله إلى عرض سعر كامل أولًا");
+      }
+      let branchCity = args.city;
+      let branchDistrict = args.district;
+      let branchStreet = args.street;
+      if (args.branchId) {
+        const projectRows = await db.select().from(projects).where(import_drizzle_orm.eq(projects.id, quotation.projectId));
+        const branch = await getBranchForClient(db, args.branchId, projectRows[0]?.clientId ?? 0);
+        if (branch) {
+          if (!branchCity.trim())
+            branchCity = branch.city;
+          if (!branchDistrict.trim())
+            branchDistrict = branch.district;
+          if (!branchStreet.trim())
+            branchStreet = branch.street;
+        }
+      }
       const dates = validateContractDates(args.startDateHijri, args.endDateHijri, quotation.maintenanceMonths);
       const repRows = await db.select().from(reps).where(import_drizzle_orm.eq(reps.id, args.repId));
       const rep = repRows[0];
       if (!rep)
         throw new Error("المندوب غير موجود");
-      const title = args.title.trim().length > 0 ? args.title : composeAddress([args.city, args.district, args.street]);
+      const title = args.title.trim().length > 0 ? args.title : composeAddress([branchCity, branchDistrict, branchStreet]);
       let inserted;
       let serial = "";
       let lastError = null;
@@ -3542,10 +3894,11 @@ var Actions = {
             repId: rep.id,
             type: args.type,
             title,
-            city: args.city,
-            district: args.district,
-            street: args.street,
+            city: branchCity,
+            district: branchDistrict,
+            street: branchStreet,
             crNumber: args.crNumber,
+            branchId: args.branchId,
             status: "لم يبدأ",
             autoCreated: false,
             startDateHijri: dates.startDateHijri,
@@ -4252,6 +4605,8 @@ var Actions = {
         serial,
         revision: "R1",
         projectId: project.id,
+        kind: "assigned",
+        branchId: contract?.branchId ?? null,
         status: "draft",
         taxRate: 15,
         subtotal: 0,
@@ -4300,12 +4655,17 @@ var Actions = {
       const db = ctx.db;
       const caller = await getAuth(ctx, args.token);
       requirePerm(caller, "finance_approval");
+      await ensureQuotationKindSchema(db);
+      await ensureBranchesSchema(db);
       const quoteRows = await db.select().from(quotations).where(import_drizzle_orm.eq(quotations.id, args.quotationId));
       const quotation = quoteRows[0];
       if (!quotation)
         throw new Error("عرض السعر غير موجود");
       if (quotation.status !== "gm_approved") {
         throw new Error("الاعتماد المالي يكون بعد تعميد المدير العام");
+      }
+      if ((quotation.kind ?? "assigned") === "preliminary") {
+        throw new Error("العرض المبدئي لا يُعتمد ماليًا ولا تُصدر له فاتورة — حوّله إلى عرض سعر كامل أولًا");
       }
       const lines = await db.select().from(quotationItems).where(import_drizzle_orm.eq(quotationItems.quotationId, args.quotationId));
       const disbRows = await db.select().from(disbursements).where(import_drizzle_orm.eq(disbursements.quotationId, args.quotationId));
@@ -4322,6 +4682,15 @@ var Actions = {
       let invoiceSerial = "";
       const existingInvoice = await db.select().from(invoices).where(import_drizzle_orm.eq(invoices.quotationId, args.quotationId));
       if (!existingInvoice[0] && project) {
+        let branchName = "";
+        let branchAddress = "";
+        if (quotation.branchId) {
+          const bRows = await db.select().from(clientBranches).where(import_drizzle_orm.eq(clientBranches.id, quotation.branchId));
+          if (bRows[0]) {
+            branchName = bRows[0].name;
+            branchAddress = bRows[0].address;
+          }
+        }
         invoiceSerial = await nextSerial(db, "INV", "INV", async (s) => {
           const used = await db.select().from(invoices).where(import_drizzle_orm.eq(invoices.serial, s));
           return !!used[0];
@@ -4331,6 +4700,9 @@ var Actions = {
           quotationId: args.quotationId,
           projectId: quotation.projectId,
           clientId: project.clientId,
+          branchId: quotation.branchId ?? null,
+          branchName,
+          branchAddress,
           subtotal: quotation.subtotal,
           maintenanceAmount: quotation.maintenanceAmount,
           taxRate: quotation.taxRate,
@@ -4379,9 +4751,19 @@ var Actions = {
       const db = ctx.db;
       const caller = await getAuth(ctx, args.token);
       requireAnyPerm(caller, ["finance_approval", "accounts"]);
+      await ensureQuotationKindSchema(db);
       const clientRows = await db.select().from(clients).where(import_drizzle_orm.eq(clients.id, args.clientId));
       if (!clientRows[0])
         throw new Error("العميل غير موجود");
+      if (args.quotationId) {
+        const qRows = await db.select().from(quotations).where(import_drizzle_orm.eq(quotations.id, args.quotationId));
+        const linkedQuote = qRows[0];
+        if (!linkedQuote)
+          throw new Error("عرض السعر غير موجود");
+        if ((linkedQuote.kind ?? "assigned") === "preliminary") {
+          throw new Error("لا تُسجَّل دفعات على عرض سعر مبدئي — حوّله إلى عرض سعر كامل أولًا");
+        }
+      }
       let invoice;
       if (args.invoiceId) {
         const invRows = await db.select().from(invoices).where(import_drizzle_orm.eq(invoices.id, args.invoiceId));
@@ -4394,6 +4776,9 @@ var Actions = {
       } else if (args.quotationId) {
         const invRows = await db.select().from(invoices).where(import_drizzle_orm.eq(invoices.quotationId, args.quotationId));
         invoice = invRows[0];
+      }
+      if (args.kind === "settlement" && !invoice) {
+        throw new Error("لا سداد بلا فاتورة — الدفعة المقدَّمة (advance) هي المسموحة قبل الفوترة");
       }
       if (args.kind === "settlement" && invoice) {
         const linked = await db.select().from(payments).where(import_drizzle_orm.eq(payments.invoiceId, invoice.id));
@@ -4646,6 +5031,11 @@ var Actions = {
         clientId: import_zod.z.number(),
         clientName: import_zod.z.string(),
         clientPhone: import_zod.z.string(),
+        clientTaxNumber: import_zod.z.string(),
+        clientCrNumber: import_zod.z.string(),
+        branchId: import_zod.z.number().nullable(),
+        branchName: import_zod.z.string(),
+        branchAddress: import_zod.z.string(),
         subtotal: import_zod.z.number(),
         maintenanceAmount: import_zod.z.number(),
         taxRate: import_zod.z.number(),
@@ -4668,6 +5058,7 @@ var Actions = {
       const db = ctx.db;
       const caller = await getAuth(ctx, args.token);
       requireAnyPerm(caller, ["finance_approval", "accounts", "reports"]);
+      await ensureBranchesSchema(db);
       const invoiceRows = await db.select().from(invoices).orderBy(import_drizzle_orm.desc(invoices.id));
       const quoteRows = await db.select().from(quotations);
       const projectRows = await db.select().from(projects);
@@ -4695,6 +5086,11 @@ var Actions = {
             clientId: inv.clientId,
             clientName: client?.name ?? "—",
             clientPhone: client?.phone ?? "",
+            clientTaxNumber: client?.taxNumber ?? "",
+            clientCrNumber: client?.crNumber ?? "",
+            branchId: inv.branchId ?? null,
+            branchName: inv.branchName || "",
+            branchAddress: inv.branchAddress || "",
             subtotal: inv.subtotal,
             maintenanceAmount: inv.maintenanceAmount,
             taxRate: inv.taxRate,
@@ -4926,7 +5322,7 @@ var Actions = {
       requirePerm(caller, "reports");
       const clientRows = await db.select().from(clients).orderBy(import_drizzle_orm.asc(clients.name));
       const projectRows = await db.select().from(projects);
-      const quoteRows = await db.select().from(quotations).where(import_drizzle_orm.eq(quotations.status, "financially_approved"));
+      const quoteRows = (await db.select().from(quotations).where(import_drizzle_orm.eq(quotations.status, "financially_approved"))).filter((q) => (q.kind ?? "assigned") === "assigned");
       const itemRows = await db.select().from(quotationItems);
       const returnRows = await db.select().from(materialReturns);
       const paymentRows = await db.select().from(payments);
@@ -4998,8 +5394,10 @@ var Actions = {
         throw new Error("العميل غير موجود");
       const projectRows = await db.select().from(projects).where(import_drizzle_orm.eq(projects.clientId, args.clientId));
       const projectIds = new Set(projectRows.map((p) => p.id));
-      const quoteRows = (await db.select().from(quotations).where(import_drizzle_orm.eq(quotations.status, "financially_approved"))).filter((q) => projectIds.has(q.projectId));
+      const quoteRows = (await db.select().from(quotations).where(import_drizzle_orm.eq(quotations.status, "financially_approved"))).filter((q) => projectIds.has(q.projectId)).filter((q) => (q.kind ?? "assigned") === "assigned");
       const quoteById = new Map(quoteRows.map((q) => [q.id, q]));
+      const branchRows = await db.select().from(clientBranches);
+      const branchById = new Map(branchRows.map((b) => [b.id, b]));
       const itemRows = await db.select().from(quotationItems);
       const itemById = new Map(itemRows.map((i) => [i.id, i]));
       const returnRows = (await db.select().from(materialReturns)).filter((r) => quoteById.has(r.quotationId));
@@ -5014,9 +5412,10 @@ var Actions = {
         sortKey: client.createdAt.getTime()
       });
       for (const q of quoteRows) {
+        const bName = q.branchId ? branchById.get(q.branchId)?.name ?? "" : "";
         raw.push({
           date: q.updatedAt.toISOString(),
-          description: `عرض سعر معتمد ماليًا ${q.serial}`,
+          description: `عرض سعر معتمد ماليًا ${q.serial}${bName ? ` — فرع: ${bName}` : ""}`,
           debit: q.total,
           credit: 0,
           balance: 0,
@@ -5379,7 +5778,7 @@ var Actions = {
       }
       const stageOf = (p) => {
         const q = latestQuoteByProject.get(p.id);
-        if (q) {
+        if (q && (q.kind ?? "assigned") !== "preliminary") {
           switch (q.status) {
             case "draft":
             case "sent":
@@ -5457,7 +5856,7 @@ var Actions = {
         const key = `s${stage}`;
         stageCounts[key] += 1;
       }
-      const approvedQuotes = quoteRows.filter((q) => q.status === "financially_approved");
+      const approvedQuotes = quoteRows.filter((q) => q.status === "financially_approved" && (q.kind ?? "assigned") === "assigned");
       const itemRows = await db.select().from(quotationItems);
       const returnRows = await db.select().from(materialReturns);
       const paymentRows = await db.select().from(payments);
@@ -5476,8 +5875,8 @@ var Actions = {
         clientsCount: clientRows.length,
         projectsCount: projectRows.length,
         stageCounts,
-        pendingGm: quoteRows.filter((q) => q.status === "client_accepted").length,
-        pendingFinancial: quoteRows.filter((q) => q.status === "gm_approved").length,
+        pendingGm: quoteRows.filter((q) => q.status === "client_accepted" && (q.kind ?? "assigned") === "assigned").length,
+        pendingFinancial: quoteRows.filter((q) => q.status === "gm_approved" && (q.kind ?? "assigned") === "assigned").length,
         quotationsCount: quoteRows.length,
         totalDebts: round2(debts),
         myPendingTasks: assignmentRows.filter((a) => a.technicianId === caller.id && !a.acceptedAt).length,
@@ -5510,7 +5909,9 @@ var Actions = {
         invoicedTotal: import_zod.z.number(),
         paidTotal: import_zod.z.number(),
         remainingTotal: import_zod.z.number(),
-        quotationsTotal: import_zod.z.number()
+        quotationsTotal: import_zod.z.number(),
+        preliminaryTotal: import_zod.z.number(),
+        preliminaryCount: import_zod.z.number()
       }),
       topClients: import_zod.z.array(import_zod.z.object({
         clientId: import_zod.z.number(),
@@ -5713,7 +6114,9 @@ var Actions = {
           invoicedTotal,
           paidTotal,
           remainingTotal: round2(invoicedTotal - paidTotal),
-          quotationsTotal: round2(quotations2.reduce((s, q) => s + q.total, 0))
+          quotationsTotal: round2(quotations2.filter((q) => (q.kind ?? "assigned") === "assigned").reduce((s, q) => s + q.total, 0)),
+          preliminaryTotal: round2(quotations2.filter((q) => (q.kind ?? "assigned") === "preliminary").reduce((s, q) => s + q.total, 0)),
+          preliminaryCount: quotations2.filter((q) => (q.kind ?? "assigned") === "preliminary").length
         },
         topClients,
         visitsSummary,

@@ -29,6 +29,8 @@ export type ContractDocData = {
   type: string;
   title: string;
   clientName: string;
+  // v001.004 (ق-003): اسم الفرع الذي صدر له العقد (اختياري).
+  branchName?: string;
   clientTaxNumber?: string;
   clientCrNumber?: string;
   clientPhone?: string;
@@ -102,6 +104,7 @@ export function buildContractDocData(input: {
   type: string;
   title: string;
   clientName: string;
+  branchName?: string;
   clientTaxNumber?: string;
   clientCrNumber?: string;
   clientPhone?: string;
@@ -119,6 +122,7 @@ export function buildContractDocData(input: {
     type: input.type,
     title: input.title,
     clientName: input.clientName,
+    branchName: input.branchName,
     clientTaxNumber: input.clientTaxNumber,
     clientCrNumber: input.clientCrNumber,
     clientPhone: input.clientPhone,
@@ -404,6 +408,7 @@ export async function buildContractDocx(
             children: [
               p("الطرف الثاني", { bold: true }),
               p(data.clientName),
+              ...(data.branchName ? [p(`فرع: ${data.branchName}`)] : []),
               p("التوقيع: ____________"),
             ],
           }),
@@ -461,7 +466,7 @@ export async function buildContractDocx(
             `الطرف الأول: ${COMPANY_NAME} — تليفون رقم: ${COMPANY_PHONE} - ترخيص رقم (10035807)`,
             { after: 140 },
           ),
-          p(`الطرف الثاني: ${data.clientName}${tax}`, { after: 60 }),
+          p(`الطرف الثاني: ${data.clientName}${data.branchName ? ` — فرع: ${data.branchName}` : ""}${tax}`, { after: 60 }),
           p(address, { after: 200 }),
           p(
             `لما كان الطرف الثاني لديه ${subject} ويرغب في عمل صيانة دورية للنظام المذكور أعلاه، ولما كان الطرف الأول إحدى الشركات المتخصصة في مجال الأمن والسلامة والمراقبة الأمنية، اتفق الطرفان بما يلي:`,
@@ -595,6 +600,7 @@ export function ContractPrintDoc({
       </p>
       <p>
         الطرف الثاني: {data.clientName}
+        {data.branchName ? ` — فرع: ${data.branchName}` : ""}
         {tax}
       </p>
       <p>{address}</p>
@@ -652,6 +658,7 @@ export function ContractPrintDoc({
         <div style={{ textAlign: "center" }}>
           <div style={{ fontWeight: 700 }}>الطرف الثاني</div>
           <div>{data.clientName}</div>
+          {data.branchName && <div>فرع: {data.branchName}</div>}
           <div>التوقيع: ____________</div>
         </div>
       </div>

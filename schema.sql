@@ -147,7 +147,7 @@ CREATE TABLE IF NOT EXISTS mrg_contracts (
   quotation_id INTEGER,
   project_id INTEGER,
   rep_id INTEGER,
-  type TEXT NOT NULL DEFAULT 'عقد صيانة',
+  type TEXT NOT NULL DEFAULT 'عقود صيانة',
   title TEXT NOT NULL DEFAULT '',
   city TEXT NOT NULL DEFAULT '',
   district TEXT NOT NULL DEFAULT '',
@@ -401,3 +401,55 @@ CREATE TABLE IF NOT EXISTS mrg_visit_survey_media (
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_mrg_visit_survey_media_survey ON mrg_visit_survey_media (survey_id);
+
+-- ============================================================ v001.004
+-- (1) عروض الأسعار: نوع العرض + الفرع.
+--   kind: 'assigned' (عرض يُسند للفنيين — الافتراضي، وكل العروض القديمة
+--   تُعامل assigned) | 'preliminary' (عرض مبدئي: لا يتحول لفاتورة ولا
+--   ينشئ قيودًا يومية؛ التحويل لعرض كامل يغيّر النوع مع بقاء الرقم).
+--   branch_id: الفرع الذي صدر له العرض (NULL = عنوان العميل الأب).
+-- (2) المشاريع: لا تغيير في المخطط — عمودا type وaddress يبقيان
+--   والبيانات القديمة محفوظة؛ الإخفاء من واجهة النافذة فقط (ق-002).
+-- (3) فروع العملاء: جدول جديد؛ الرقم الضريبي والسجل التجاري لا
+--   يُخزنان على الفرع — يُعرضان من العميل الأب فقط (ق-003).
+-- إضافية فقط — idempotent، لا تحذف ولا تغيّر أي بيانات قائمة.
+CREATE TABLE IF NOT EXISTS mrg_client_branches (
+  id SERIAL PRIMARY KEY,
+  client_id INTEGER NOT NULL REFERENCES mrg_clients(id) ON DELETE CASCADE,
+  name TEXT NOT NULL DEFAULT '',
+  city TEXT NOT NULL DEFAULT '',
+  district TEXT NOT NULL DEFAULT '',
+  street TEXT NOT NULL DEFAULT '',
+  building_number TEXT NOT NULL DEFAULT '',
+  sub_number TEXT NOT NULL DEFAULT '',
+  postal_code TEXT NOT NULL DEFAULT '',
+  address TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_mrg_client_branches_client ON mrg_client_branches (client_id);
+-- E-07: بلا اسمين متماثلين لعميل واحد (وإلا التبست المطبوعات).
+CREATE UNIQUE INDEX IF NOT EXISTS idx_mrg_client_branches_client_name ON mrg_client_branches (client_id, name);
+
+ALTER TABLE mrg_quotations ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'assigned';
+-- E-02/§8: قيد نوع صريح — القيمتان الوحيدتان المسموحتان.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'mrg_quotations_kind_check') THEN
+    ALTER TABLE mrg_quotations ADD CONSTRAINT mrg_quotations_kind_check CHECK (kind IN ('assigned', 'preliminary'));
+  END IF;
+END $$;
+ALTER TABLE mrg_quotations ADD COLUMN IF NOT EXISTS branch_id INTEGER;
+ALTER TABLE mrg_contracts ADD COLUMN IF NOT EXISTS branch_id INTEGER;
+-- E-07: الفرع على الفاتورة + لقطة عنوان وقت الإصدار (تعديل الفرع لاحقاً
+-- لا يغيّر فاتورة صادرة — مستند ضريبي).
+ALTER TABLE mrg_invoices ADD COLUMN IF NOT EXISTS branch_id INTEGER;
+ALTER TABLE mrg_invoices ADD COLUMN IF NOT EXISTS branch_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE mrg_invoices ADD COLUMN IF NOT EXISTS branch_address TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_mrg_quotations_branch ON mrg_quotations (branch_id);
+CREATE INDEX IF NOT EXISTS idx_mrg_contracts_branch ON mrg_contracts (branch_id);
+CREATE INDEX IF NOT EXISTS idx_mrg_invoices_branch ON mrg_invoices (branch_id);
+-- إصلاح مكتشف أثناء اختبار 001.004 (ب-3): العقد التلقائي عند التعميد
+-- كان يُنشأ بنوع 'عقد صيانة' (مفرد) بينما computeVisitDates يقارن
+-- بـ'عقود صيانة' — فكانت تُولَّد زيارة واحدة فقط بدل 13. توحيد القيمة
+-- الافتراضية مع مفردات نوع العقد في createContract.
+ALTER TABLE mrg_contracts ALTER COLUMN type SET DEFAULT 'عقود صيانة';

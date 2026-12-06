@@ -1,6 +1,6 @@
 // النظام المدمج — اختبار محلي كامل ضد Neon (جداول mrg_* فقط).
 // - ينفّذ schema.sql (idempotent) ثم يشغّل local-server.js.
-// - يختبر: الصحة (28 جدولًا)، دخول 1/1 (صلاحيات 22/22)، دورة كاملة (عميل → مشروع → إسناد فني → قبول
+// - يختبر: الصحة (29 جدولًا)، دخول 1/1 (صلاحيات 22/22)، دورة كاملة (عميل → مشروع → إسناد فني → قبول
 //   المهمة → معاينة موقع (صورة) → قبول المعاينة → عرض سعر → إرسال → قبول
 //   العميل → اعتماد المدير العام → صرف مواد → اعتماد مالي → فاتورة
 //   INV-0001 → ميزان مراجعة متوازن → تحصيل → مرتجع → رصيد نهائي)، الترقيم
@@ -89,15 +89,85 @@ async function call(action, args, token) {
 async function runSchema() {
   const { db } = require("@vercel/postgres");
   const sqlText = fs.readFileSync(path.join(ROOT, "schema.sql"), "utf8");
-  const stmts = sqlText
-    .split("\n")
-    .filter((l) => !l.trim().startsWith("--"))
-    .join("\n")
-    .split(";")
-    .map((s) => s.trim())
-    .filter(Boolean);
+  // D-3 (إصلاح 001.004): مقسّم SQL يحترم الاقتباس بالدولار $$...$$ (و$tag$)
+  // والاقتباس المفرد/المزدوج والتعليقات — لا تقسيم على ";" داخل أي منها.
+  // التقسيم الساذج السابق على ";" كان يكسر كتلة DO $$ لقيد CHECK على kind
+  // (خطأ unterminated dollar-quoted string) فيتعطل الاختبار قبل أي فحص.
+  const stmts = splitSqlStatements(sqlText);
   for (const s of stmts) await db.query(s);
-  check("schema.sql نفّذ كل الجداول (28 جدولًا + فهارس)", true);
+  check("schema.sql نفّذ كل الجداول (29 جدولًا + فهارس)", true);
+}
+
+// يقسّم نص SQL إلى عبارات على ";" خارج الاقتباس والتعليقات فقط.
+function splitSqlStatements(sqlText) {
+  const stmts = [];
+  let cur = "";
+  let i = 0;
+  const n = sqlText.length;
+  let dollarTag = null; // داخل $$...$$ أو $tag$...$tag$
+  let inSingle = false; // '...'
+  let inDouble = false; // "..."
+  let inLineComment = false; // -- حتى نهاية السطر
+  let inBlockComment = false; // /* ... */
+  while (i < n) {
+    const ch = sqlText[i];
+    const next = sqlText[i + 1];
+    if (inLineComment) {
+      cur += ch;
+      if (ch === "\n") inLineComment = false;
+      i++;
+      continue;
+    }
+    if (inBlockComment) {
+      cur += ch;
+      if (ch === "*" && next === "/") { cur += next; i += 2; inBlockComment = false; continue; }
+      i++;
+      continue;
+    }
+    if (dollarTag !== null) {
+      if (sqlText.startsWith(dollarTag, i)) { cur += dollarTag; i += dollarTag.length; dollarTag = null; continue; }
+      cur += ch;
+      i++;
+      continue;
+    }
+    if (inSingle) {
+      cur += ch;
+      if (ch === "'") {
+        if (next === "'") { cur += next; i += 2; continue; } // '' هروب داخل السلسلة
+        inSingle = false;
+      }
+      i++;
+      continue;
+    }
+    if (inDouble) {
+      cur += ch;
+      if (ch === '"') {
+        if (next === '"') { cur += next; i += 2; continue; }
+        inDouble = false;
+      }
+      i++;
+      continue;
+    }
+    if (ch === "-" && next === "-") { inLineComment = true; cur += "--"; i += 2; continue; }
+    if (ch === "/" && next === "*") { inBlockComment = true; cur += "/*"; i += 2; continue; }
+    if (ch === "'") { inSingle = true; cur += ch; i++; continue; }
+    if (ch === '"') { inDouble = true; cur += ch; i++; continue; }
+    if (ch === "$") {
+      const m = /^\$[A-Za-z_][A-Za-z0-9_]*\$|^\$\$/.exec(sqlText.slice(i));
+      if (m) { dollarTag = m[0]; cur += dollarTag; i += dollarTag.length; continue; }
+      cur += ch; i++; continue; // $1 ونحوه: ليس بداية اقتباس
+    }
+    if (ch === ";") {
+      if (cur.trim()) stmts.push(cur.trim());
+      cur = "";
+      i++;
+      continue;
+    }
+    cur += ch;
+    i++;
+  }
+  if (cur.trim()) stmts.push(cur.trim());
+  return stmts;
 }
 
 function startServer() {
@@ -144,7 +214,7 @@ async function main() {
   try {
     const health = await waitHealth();
     check("GET /api/health يعيد ok + postgres", health.ok === true && health.db === "postgres", JSON.stringify(health));
-    check("health يعدّ جداول mrg_* فقط (28)", health.mrg_tables === 28, "mrg_tables=" + health.mrg_tables);
+    check("health يعدّ جداول mrg_* فقط (29)", health.mrg_tables === 29, "mrg_tables=" + health.mrg_tables);
 
     const staticRes = await fetch(`${BASE}/`);
     const html = await staticRes.text();

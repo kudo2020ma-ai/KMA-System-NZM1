@@ -55,6 +55,7 @@ type ProjectsData = ApiResponse<typeof api, "listProjects">;
 export type ProjectRow = ProjectsData["projects"][number];
 type ClientsData = ApiResponse<typeof api, "listClients">;
 type ClientRow = ClientsData["clients"][number];
+type BranchRow = ApiResponse<typeof api, "listBranches">["branches"][number];
 type RepsData = ApiResponse<typeof api, "listReps">;
 type RepRow = RepsData["reps"][number];
 
@@ -464,7 +465,9 @@ function DecisionReports() {
               <MiniStat label="إجمالي الفواتير" value={fmt(d.revenue.invoicedTotal)} />
               <MiniStat label="المسدد" value={fmt(d.revenue.paidTotal)} />
               <MiniStat label="المتبقي" value={fmt(d.revenue.remainingTotal)} />
-              <MiniStat label="إجمالي عروض الأسعار" value={fmt(d.revenue.quotationsTotal)} />
+              <MiniStat label="إجمالي عروض الأسعار (الكاملة)" value={fmt(d.revenue.quotationsTotal)} />
+              <MiniStat label="عروض مبدئية (تقديرية — لا تُفوتر)" value={fmt(d.revenue.preliminaryTotal)} />
+              <MiniStat label="عدد العروض المبدئية" value={String(d.revenue.preliminaryCount)} />
             </div>
           </ReportBlock>
 
@@ -1521,11 +1524,209 @@ function ClientForm({ row, onClose }: { row: ClientRow | null; onClose: () => vo
           <Btn variant="gold" type="submit" disabled={save.isPending}>حفظ</Btn>
         </div>
       </form>
+      {/* D-1 (إصلاح 001.004): قسم الفروع خارج <form> العميل تماماً — نموذج
+          <form> داخل نموذج <form> غير صالح في HTML: المتصفح يتجاهل وسم
+          النموذج الداخلي فيصبح زر «حفظ الفرع» تابعاً لنموذج العميل الخارجي
+          فيقدّمه تقديماً أصلياً (native GET) ويعيد تحميل التطبيق بلا إنشاء
+          الفرع. هنا BranchForm نموذج مستقل شقيق لنموذج العميل، لا متداخل فيه. */}
+      {row && (
+        <div className="mt-3 rounded-xl border border-[var(--border)] p-3">
+          <ClientBranches client={row} />
+        </div>
+      )}
     </Modal>
   );
 }
 
-const PROJECT_TYPES = ["سلامة", "تركيب كاميرات", "مضخات", "توريد أدوات سلامة", "صيانة", "أخرى"];
+// ================================================================ فروع العملاء (v001.004 — ق-003)
+// الفرع يختلف عن العميل الأب بالعنوان فقط؛ الرقم الضريبي والسجل التجاري
+// يُعرضان من العميل الأب للقراءة فقط (وراثة، لا تُخزن على الفرع).
+function ClientBranches({ client }: { client: ClientRow }) {
+  const { token } = useSession();
+  const qc = useQueryClient();
+  const q = useQuery({
+    queryKey: ["branches", client.id],
+    queryFn: () => api.listBranches({ token, clientId: client.id }),
+  });
+  const [form, setForm] = useState<BranchRow | "new" | null>(null);
+  const [confirmDel, setConfirmDel] = useState<BranchRow | null>(null);
+  const [delError, setDelError] = useState("");
+  const delBranch = useMutation({
+    mutationFn: async (id: number) => await api.deleteBranch({ token, id }),
+    onSuccess: () => {
+      void qc.invalidateQueries();
+      setConfirmDel(null);
+      setDelError("");
+    },
+    onError: (e) => {
+      setDelError(errMsg(e));
+      setConfirmDel(null);
+    },
+  });
+  return (
+    <div className="space-y-2">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-sm font-bold">الفروع</span>
+        <Btn variant="gold" onClick={() => setForm("new")}>
+          <Plus size={15} /> اضافه فرع جديد
+        </Btn>
+      </div>
+      <p className="text-xs text-[var(--dim)]">
+        الرقم الضريبي ({client.taxNumber || "—"}) والسجل التجاري (
+        {client.crNumber || "—"}) موروثان من العميل — يُعرضان على كل فرع ولا
+        يُخزنان عليه.
+      </p>
+      {q.isLoading && <LoadingBox />}
+      {q.isError && <ErrorBox message={errMsg(q.error)} />}
+      {delError && <ErrorBox message={delError} />}
+      {q.data && q.data.branches.length === 0 && !form && (
+        <p className="text-sm text-[var(--dim)]">لا توجد فروع لهذا العميل بعد.</p>
+      )}
+      <div className="space-y-2">
+        {(q.data?.branches ?? []).map((b) => (
+          <div
+            key={b.id}
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--surface-alt)] px-3 py-2 text-sm"
+          >
+            <span>
+              <b>{b.name}</b>
+              {b.address && <span className="text-[var(--dim)]"> — {b.address}</span>}
+            </span>
+            <span className="flex gap-1">
+              <Btn variant="soft" onClick={() => setForm(b)} ariaLabel="تعديل الفرع">
+                تعديل
+              </Btn>
+              <Btn
+                variant="soft"
+                onClick={() => setConfirmDel(b)}
+                ariaLabel="حذف الفرع"
+              >
+                <Trash2 size={15} />
+              </Btn>
+            </span>
+          </div>
+        ))}
+      </div>
+      {form && (
+        <BranchForm
+          client={client}
+          row={form === "new" ? null : form}
+          onClose={() => setForm(null)}
+        />
+      )}
+      {confirmDel && (
+        <Confirm
+          text={`حذف الفرع «${confirmDel.name}» نهائيًا؟ لا يمكن حذف فرع مرتبط بعروض أسعار أو عقود أو فواتير.`}
+          confirmLabel="حذف نهائي"
+          onCancel={() => setConfirmDel(null)}
+          onConfirm={() => delBranch.mutate(confirmDel.id)}
+          busy={delBranch.isPending}
+        />
+      )}
+    </div>
+  );
+}
+
+// نموذج الفرع — نموذج <form> مستقل يُعرض شقيقاً لنموذج العميل لا داخله
+// (انظر تعليق D-1 في ClientForm): لا يُعاد تداخله داخل أي <form> آخر أبداً.
+function BranchForm({
+  client,
+  row,
+  onClose,
+}: {
+  client: ClientRow;
+  row: BranchRow | null;
+  onClose: () => void;
+}) {
+  const { token } = useSession();
+  const qc = useQueryClient();
+  const [name, setName] = useState(row?.name ?? "");
+  const [city, setCity] = useState(row?.city ?? "");
+  const [district, setDistrict] = useState(row?.district ?? "");
+  const [street, setStreet] = useState(row?.street ?? "");
+  const [buildingNumber, setBuildingNumber] = useState(row?.buildingNumber ?? "");
+  const [subNumber, setSubNumber] = useState(row?.subNumber ?? "");
+  const [postalCode, setPostalCode] = useState(row?.postalCode ?? "");
+  const [error, setError] = useState("");
+  const save = useMutation({
+    mutationFn: async () => {
+      const payload = {
+        token,
+        name: name.trim(),
+        city,
+        district,
+        street,
+        buildingNumber,
+        subNumber,
+        postalCode,
+      };
+      return row
+        ? await api.updateBranch({ ...payload, id: row.id })
+        : await api.createBranch({ ...payload, clientId: client.id });
+    },
+    onSuccess: () => {
+      void qc.invalidateQueries();
+      onClose();
+    },
+    onError: (e) => setError(errMsg(e)),
+  });
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    if (!name.trim()) {
+      setError("اكتب اسم الفرع");
+      return;
+    }
+    save.mutate();
+  };
+  return (
+    <form
+      onSubmit={submit}
+      className="space-y-3 rounded-xl border border-[var(--gold)] bg-[var(--surface)] p-3"
+    >
+      <div className="text-sm font-bold">{row ? "تعديل فرع" : "فرع جديد"}</div>
+      <Field label="اسم الفرع *">
+        <input className={inputCls} value={name} onChange={(e) => setName(e.target.value)} placeholder="مثال: كافيه ديفني" />
+      </Field>
+      <div className="grid grid-cols-2 gap-3 text-sm">
+        <div>
+          <span className="mb-1 block text-xs text-[var(--dim)]">الرقم الضريبي (من العميل — للقراءة فقط)</span>
+          <div className="rounded-lg bg-[var(--surface-alt)] px-3 py-2" dir="ltr">{client.taxNumber || "—"}</div>
+        </div>
+        <div>
+          <span className="mb-1 block text-xs text-[var(--dim)]">السجل التجاري (من العميل — للقراءة فقط)</span>
+          <div className="rounded-lg bg-[var(--surface-alt)] px-3 py-2" dir="ltr">{client.crNumber || "—"}</div>
+        </div>
+      </div>
+      <div className="grid grid-cols-3 gap-3">
+        <Field label="المدينة">
+          <input className={inputCls} value={city} onChange={(e) => setCity(e.target.value)} />
+        </Field>
+        <Field label="الحي">
+          <input className={inputCls} value={district} onChange={(e) => setDistrict(e.target.value)} />
+        </Field>
+        <Field label="الشارع">
+          <input className={inputCls} value={street} onChange={(e) => setStreet(e.target.value)} />
+        </Field>
+      </div>
+      <div className="grid grid-cols-3 gap-3">
+        <Field label="رقم المبنى">
+          <input className={inputCls} value={buildingNumber} onChange={(e) => setBuildingNumber(e.target.value)} dir="ltr" />
+        </Field>
+        <Field label="الرقم الفرعي">
+          <input className={inputCls} value={subNumber} onChange={(e) => setSubNumber(e.target.value)} dir="ltr" />
+        </Field>
+        <Field label="رمز البريد">
+          <input className={inputCls} value={postalCode} onChange={(e) => setPostalCode(e.target.value)} dir="ltr" />
+        </Field>
+      </div>
+      {error && <ErrorBox message={error} />}
+      <div className="flex justify-end gap-2 pt-1">
+        <Btn variant="ghost" onClick={onClose}>إلغاء</Btn>
+        <Btn variant="gold" type="submit" disabled={save.isPending}>حفظ الفرع</Btn>
+      </div>
+    </form>
+  );
+}
 
 function ProjectForm({
   row,
@@ -1539,19 +1740,22 @@ function ProjectForm({
   const { token } = useSession();
   const qc = useQueryClient();
   const [clientId, setClientId] = useState(row?.clientId ?? clients[0]?.id ?? 0);
-  const [type, setType] = useState(row?.type ?? "سلامة");
-  const [address, setAddress] = useState(row?.address ?? "");
+  // v001.004 (ق-002): خانتي «نوع العمل المطلوب» و«عنوان الموقع» أُخفيتا من
+  // النافذة؛ يُرسل type وaddress فارغين ويقبلها الخادم، وعمودا قاعدة
+  // البيانات والبيانات القديمة باقية دون حذف.
   const [description, setDescription] = useState(row?.description ?? "");
   const [serial, setSerial] = useState(row?.serial ?? "");
   const [error, setError] = useState("");
   const save = useMutation({
     mutationFn: async () => {
       if (row) {
+        // E-06: عند تعديل مشروع قديم يُحفظ type/address القدمان كما هما —
+        // لا يُرسل "" فوقهما أبداً (النافذة لا تعرضهما أصلاً).
         return await api.updateProject({
           token,
           id: row.id,
-          type: type.trim(),
-          address,
+          type: row.type,
+          address: row.address,
           description,
           serial: serial.trim(),
         });
@@ -1559,8 +1763,8 @@ function ProjectForm({
       return await api.createProject({
         token,
         clientId,
-        type: type.trim(),
-        address,
+        type: "",
+        address: "",
         description,
         ...(serial.trim() ? { serial: serial.trim() } : {}),
       });
@@ -1573,10 +1777,6 @@ function ProjectForm({
   });
   const submit = (e: FormEvent) => {
     e.preventDefault();
-    if (!type.trim()) {
-      setError("اكتب نوع العمل المطلوب");
-      return;
-    }
     if (!row && !clientId) {
       setError("اختر العميل");
       return;
@@ -1595,17 +1795,6 @@ function ProjectForm({
             </select>
           </Field>
         )}
-        <Field label="نوع العمل المطلوب *">
-          <input {...FIELDS.createProject.type} className={inputCls} value={type} onChange={(e) => setType(e.target.value)} list="project-types" />
-          <datalist id="project-types">
-            {PROJECT_TYPES.map((t) => (
-              <option key={t} value={t} />
-            ))}
-          </datalist>
-        </Field>
-        <Field label="عنوان الموقع">
-          <input {...FIELDS.createProject.address} className={inputCls} value={address} onChange={(e) => setAddress(e.target.value)} />
-        </Field>
         <Field label="وصف العمل المطلوب">
           <textarea {...FIELDS.createProject.description} className={inputCls} value={description} onChange={(e) => setDescription(e.target.value)} rows={3} />
         </Field>
