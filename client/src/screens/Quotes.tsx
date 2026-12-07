@@ -23,6 +23,7 @@ fmtDate,
 useDenied,
 waLink,
 } from "../lib";
+import { LocationQr } from "../qr";
 import {
 Badge,
 Btn,
@@ -210,7 +211,7 @@ export function Quotations() {
     | null
   >(null);
   const [kindMenu, setKindMenu] = useState(false);
-  const [convertFor, setConvertFor] = useState<QuotationRow | null>(null);
+  const [reviseFor, setReviseFor] = useState<QuotationRow | null>(null);
   const [newProjectId, setNewProjectId] = useState(0);
   const [kindFilter, setKindFilter] = useState<"all" | "assigned" | "preliminary">("all");
   const [clientReply, setClientReply] = useState<QuotationRow | null>(null);
@@ -222,13 +223,9 @@ export function Quotations() {
   });
   const revise = useMutation({
     mutationFn: async (id: number) => await api.createQuotationRevision({ token, id }),
-    onSuccess: () => void qc.invalidateQueries(),
-  });
-  const convert = useMutation({
-    mutationFn: async (id: number) => await api.convertQuotationToFull({ token, id }),
     onSuccess: () => {
       void qc.invalidateQueries();
-      setConvertFor(null);
+      setReviseFor(null);
     },
   });
   const del = useMutation({
@@ -241,6 +238,27 @@ export function Quotations() {
 
   const acceptedProjects = (projectsQ.data?.projects ?? []).filter(
     (p) => p.status === "inspection_accepted" || p.noAssignment === true,
+  );
+  // د-25 (قرار صاحب النظام 2026-12-07): «قبل المعاينة» معناها عرض
+  // السعر — المشروع الذي قَبِل عرض السعر لا يُعمل له إلا عرض مسند
+  // واحد. فالقائمة تحجب المشروع عن الإنشاء فقط عند وجود عرض مسند
+  // حي له (غير مستبدل بمراجعة)؛ أما المبدئي — حياً كان أو مقبولاً —
+  // فلا يحجب المسند الوحيد، ويبقى المشروع في القائمة لإنشائه.
+  const liveAssignedByProject = new Map(
+    (q.data?.quotations ?? [])
+      .filter((x) => x.supersededBy === null && (x.kind ?? "assigned") === "assigned")
+      .map((x) => [x.projectId, x]),
+  );
+  const livePreliminaryByProject = new Map(
+    (q.data?.quotations ?? [])
+      .filter((x) => x.supersededBy === null && (x.kind ?? "assigned") === "preliminary")
+      .map((x) => [x.projectId, x]),
+  );
+  const creatableProjects = acceptedProjects.filter(
+    (p) => !liveAssignedByProject.has(p.id),
+  );
+  const blockedProjects = acceptedProjects.filter((p) =>
+    liveAssignedByProject.has(p.id),
   );
   const settings = settingsQ.data;
 
@@ -270,7 +288,7 @@ export function Quotations() {
               aria-label="اختر مشروعًا مقبولة معاينته"
             >
               <option value={0}>اختر مشروعًا قُبلت معاينته…</option>
-              {acceptedProjects.map((p) => (
+              {creatableProjects.map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.serial} — {p.clientName}
                   {p.type ? ` (${p.type})` : ""}
@@ -281,6 +299,7 @@ export function Quotations() {
               <Btn
                 variant="gold"
                 disabled={!newProjectId}
+                className="whitespace-nowrap"
                 onClick={() => setKindMenu((v) => !v)}
                 ariaLabel="خيارات عرض سعر جديد"
               >
@@ -301,14 +320,24 @@ export function Quotations() {
                   </button>
                   <button
                     type="button"
-                    className="block w-full border-t border-[var(--border)] px-4 py-2.5 text-right text-sm hover:bg-[var(--surface-alt)]"
+                    className="block w-full border-t border-[var(--border)] px-4 py-2.5 text-right text-sm hover:bg-[var(--surface-alt)] disabled:opacity-50"
+                    disabled={livePreliminaryByProject.has(newProjectId)}
+                    title={
+                      livePreliminaryByProject.has(newProjectId)
+                        ? "يوجد عرض سعر مبدئي واحد لهذا المشروع — استخدم المراجعة لإعادة التسعير"
+                        : undefined
+                    }
                     onClick={() => {
                       setKindMenu(false);
                       setEditor({ mode: "create", projectId: newProjectId, kind: "preliminary" });
                     }}
                   >
                     <span className="block font-bold">عمل عرض سعر مبدئي</span>
-                    <span className="block text-xs text-[var(--dim)]">لا يتحول إلى فاتورة ولا ينشئ قيودًا — يُحوَّل لعرض كامل لاحقًا بنفس الرقم</span>
+                    <span className="block text-xs text-[var(--dim)]">
+                      {livePreliminaryByProject.has(newProjectId)
+                        ? "يوجد عرض سعر مبدئي واحد لهذا المشروع — استخدم المراجعة لإعادة التسعير"
+                        : "تقديري غير ملزم — لا يتحول إلى فاتورة ولا ينشئ قيودًا؛ وبعد قبول العميل يُعمَّد في شاشة التعميد ليبدأ صرف المواد"}
+                    </span>
                   </button>
                 </div>
               )}
@@ -316,6 +345,20 @@ export function Quotations() {
           </div>
         )}
       </div>
+
+      {blockedProjects.length > 0 && (
+        <p className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm dark:bg-amber-950">
+          المشروع الذي قَبِل عرض السعر لا يُعمل له إلا عرض مسند واحد —
+          هذه المشاريع لها عرض مسند بالفعل ولا تقبل عرضاً آخر:{" "}
+          {blockedProjects
+            .map(
+              (p) =>
+                `${p.serial} (العرض ${liveAssignedByProject.get(p.id)?.serial ?? ""})`,
+            )
+            .join("، ")}
+          . لإصدار نسخة جديدة استخدم «إصدار مراجعة جديدة» من العرض الحالي.
+        </p>
+      )}
 
       {q.isLoading && <LoadingBox />}
       {q.isError && <ErrorBox message={errMsg(q.error)} />}
@@ -373,6 +416,20 @@ export function Quotations() {
                       سبب رفض التعميد: {row.gmReason}
                     </div>
                   )}
+                  {(row.branchLocationUrl || row.clientLocationUrl) && (
+                    <div className="mt-2">
+                      <LocationQr
+                        url={row.branchLocationUrl || row.clientLocationUrl}
+                        label={
+                          row.branchName
+                            ? `موقع الفرع — ${row.branchName}`
+                            : `موقع العميل — ${row.clientName}`
+                        }
+                        sub={row.branchAddress}
+                        size={72}
+                      />
+                    </div>
+                  )}
                 </div>
                 <div className="flex flex-wrap gap-1.5">
                   {settings && (
@@ -403,7 +460,14 @@ export function Quotations() {
                         تعديل
                       </Btn>
                       <Btn variant="gold" onClick={() => send.mutate(row.id)} disabled={send.isPending}>
-                        <Send size={15} /> إرسال للعميل
+                        <Send size={15} /> ارسل للعميل
+                      </Btn>
+                      <Btn
+                        variant="soft"
+                        disabled
+                        title="يُسجَّل رد العميل بعد إرسال العرض إليه"
+                      >
+                        تسجيل رد العميل
                       </Btn>
                       <Btn
                         variant="soft"
@@ -415,26 +479,22 @@ export function Quotations() {
                     </>
                   )}
                   {canQuotes && row.status === "sent" && (
-                    <Btn variant="gold" onClick={() => setClientReply(row)}>
-                      تسجيل رد العميل
-                    </Btn>
-                  )}
-                  {canQuotes &&
-                    row.kind === "preliminary" &&
-                    (row.status === "draft" ||
-                      row.status === "sent" ||
-                      row.status === "client_accepted") && (
-                      <Btn variant="gold" onClick={() => setConvertFor(row)}>
-                        تحويل إلى عرض سعر كامل
+                    <>
+                      <Btn variant="soft" disabled title="أُرسل هذا العرض للعميل">
+                        <Send size={15} /> أُرسل للعميل
                       </Btn>
-                    )}
+                      <Btn variant="gold" onClick={() => setClientReply(row)}>
+                        تسجيل رد العميل
+                      </Btn>
+                    </>
+                  )}
                   {canQuotes &&
                     row.supersededBy === null &&
                     row.status !== "gm_approved" &&
                     row.status !== "financially_approved" && (
                       <Btn
                         variant="soft"
-                        onClick={() => revise.mutate(row.id)}
+                        onClick={() => setReviseFor(row)}
                         disabled={revise.isPending}
                       >
                         إصدار مراجعة جديدة
@@ -504,13 +564,13 @@ export function Quotations() {
           busy={del.isPending}
         />
       )}
-      {convertFor && (
+      {reviseFor && (
         <Confirm
-          text={`تحويل عرض السعر المبدئي «${convertFor.serial}» إلى عرض سعر كامل؟ يبقى الرقم نفسه، ويُسجَّل التحويل في سجل التدقيق.`}
-          confirmLabel="تحويل إلى عرض كامل"
-          onCancel={() => setConvertFor(null)}
-          onConfirm={() => convert.mutate(convertFor.id)}
-          busy={convert.isPending}
+          text={`إصدار مراجعة جديدة من عرض السعر «${reviseFor.serial}»؟ ستفتح مراجعة جديدة فارغة تماماً — بلا بنود ولا مبالغ — وتُدخل البيانات يدوياً. المراجعة الحالية تُستبدل بها ولا تُحذف.`}
+          confirmLabel="إصدار مراجعة فارغة"
+          onCancel={() => setReviseFor(null)}
+          onConfirm={() => revise.mutate(reviseFor.id)}
+          busy={revise.isPending}
         />
       )}
     </div>
@@ -667,9 +727,9 @@ function QuotationEditor({
       <form onSubmit={submit} className="space-y-4">
         {kind === "preliminary" && (
           <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm dark:bg-amber-950">
-            <b>عرض سعر مبدئي</b> — لا يتحول إلى فاتورة ولا ينشئ قيودًا
-            يومية. يمكن تحويله لاحقًا إلى عرض سعر كامل من شاشة عروض
-            الأسعار مع بقاء الرقم نفسه.
+            <b>عرض سعر مبدئي</b> — تقديري غير ملزم، لا يتحول إلى فاتورة ولا
+            ينشئ قيودًا يومية ولا عقدًا؛ وبعد قبول العميل يُعمَّد في شاشة
+            التعميد ليبدأ صرف المواد.
           </div>
         )}
         <Field label="الفرع (اختياري — بدونه يُستخدم عنوان العميل)">
@@ -822,7 +882,10 @@ function ClientReplyModal({ row, onClose }: { row: QuotationRow; onClose: () => 
       <p className="mb-3 leading-7">
         العميل {row.clientName} — الإجمالي {fmt(row.total)}. عند القبول تصل
         إشعارات للمدير العام للاعتماد والتعميد الإلكتروني، ولإدارة الحسابات
-        لبدء صرف المواد، وللسكرتارية لتجهيز العقود.
+        لبدء صرف المواد
+        {row.kind === "preliminary"
+          ? "."
+          : "، وللسكرتارية لتجهيز العقود."}
       </p>
       <Field label="ملاحظة العميل (اختياري)">
         <textarea {...FIELDS.clientDecision.note} className={inputCls} rows={2} value={note} onChange={(e) => setNote(e.target.value)} />
@@ -850,23 +913,31 @@ export function Approval() {
   const [rejectFor, setRejectFor] = useState<QuotationRow | null>(null);
   const [reason, setReason] = useState("");
   const [error, setError] = useState("");
+  // v001.005 (د-23 — البند ثامناً): رسالة التحويل التلقائي بعد التعميد.
+  // ق-013 المراجَع: للمبدئي تحويل لصرف المواد فقط (لا فاتورة ولا عقود).
+  const [approvedNotice, setApprovedNotice] = useState<{
+    serial: string;
+    preliminary: boolean;
+  } | null>(null);
   const decide = useMutation({
     mutationFn: async (args: { id: number; decision: "approved" | "rejected"; reason: string }) =>
       await api.gmDecision({ token, id: args.id, decision: args.decision, reason: args.reason }),
-    onSuccess: () => {
+    onSuccess: (_d, vars) => {
       void qc.invalidateQueries();
       setRejectFor(null);
       setReason("");
+      if (vars.decision === "approved") {
+        const row = (q.data?.quotations ?? []).find((x) => x.id === vars.id);
+        setApprovedNotice({
+          serial: row ? row.serial : String(vars.id),
+          preliminary: (row?.kind ?? "assigned") === "preliminary",
+        });
+      }
     },
     onError: (e) => {
       setError(errMsg(e));
       denied.report(e);
     },
-  });
-  const convert = useMutation({
-    mutationFn: async (id: number) => await api.convertQuotationToFull({ token, id }),
-    onSuccess: () => void qc.invalidateQueries(),
-    onError: (e) => setError(errMsg(e)),
   });
   if (q.isLoading) return <LoadingBox />;
   if (q.isError) return <ErrorBox message={errMsg(q.error)} />;
@@ -878,6 +949,25 @@ export function Approval() {
     <div className="space-y-5">
       <h2 className="text-lg font-bold">التعميد — اعتماد المدير العام الإلكتروني</h2>
       {error && <ErrorBox message={error} />}
+      {approvedNotice && (
+        <div className="rounded-xl border border-emerald-300 bg-emerald-50 p-3 text-sm dark:bg-emerald-950">
+          <b>تم تعميد عرض السعر {approvedNotice.serial}.</b>{" "}
+          {approvedNotice.preliminary ? (
+            <>
+              حُوِّل تلقائياً إلى إدارة الحسابات لبدء صرف المواد — ظهر الآن
+              في «قرارات سابقة» أدناه ضمن العروض المعتمدة.
+            </>
+          ) : (
+            <>
+              حُوِّل تلقائياً إلى إدارة الحسابات لبدء صرف المواد وتجهيز
+              العقود — ظهر الآن في «قرارات سابقة» أدناه ضمن العروض المعتمدة.
+            </>
+          )}
+          <span className="mr-2">
+            <Btn variant="ghost" onClick={() => setApprovedNotice(null)}>إغلاق</Btn>
+          </span>
+        </div>
+      )}
       {pending.length === 0 && (
         <EmptyState text="لا توجد عروض بانتظار التعميد — تظهر هنا العروض التي قبلها العملاء" />
       )}
@@ -886,7 +976,12 @@ export function Approval() {
           <article key={row.id} className="rounded-xl border-2 border-[var(--gold)] bg-[var(--surface)] p-4">
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div>
-                <div className="font-mono font-bold">{row.serial}</div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-mono font-bold">{row.serial}</span>
+                  {row.kind === "preliminary" && (
+                    <Badge tone="bg-amber-200 text-amber-900">مبدئي</Badge>
+                  )}
+                </div>
                 <div className="mt-1 text-sm text-[var(--dim)]">
                   {row.clientName} — مشروع {row.projectSerial}
                   {row.projectType ? ` (${row.projectType})` : ""}
@@ -899,41 +994,34 @@ export function Approval() {
                 <div className="mt-1 text-sm text-[var(--dim)]">
                   البنود: {row.items.map((i) => `${i.name} ×${i.qty}`).join("، ")}
                 </div>
+                {row.kind === "preliminary" && (
+                  <div className="mt-1 text-sm text-amber-700 dark:text-amber-300">
+                    <span className="rounded-full bg-amber-200 px-2.5 py-1 text-xs font-bold text-amber-900 dark:bg-amber-900 dark:text-amber-100">
+                      مبدئي — يُعمَّد لصرف المواد فقط (بلا عقد وبلا فاتورة)
+                    </span>
+                    <span className="mr-2">
+                      عرض مبدئي مقبول من العميل — يُعمَّد هنا ليبدأ صرف المواد؛ بلا فاتورة وبلا عقد.
+                    </span>
+                  </div>
+                )}
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                {row.kind === "preliminary" ? (
-                  <>
-                    <span className="text-sm font-bold text-amber-700 dark:text-amber-300">
-                      عرض سعر مبدئي — لا يُعمَّد قبل تحويله إلى عرض سعر كامل
-                    </span>
-                    <Btn
-                      variant="gold"
-                      onClick={() => convert.mutate(row.id)}
-                      disabled={convert.isPending}
-                    >
-                      تحويل إلى عرض سعر كامل
-                    </Btn>
-                  </>
-                ) : (
-                  <>
-                    <Btn
-                      variant="danger"
-                      onClick={() => {
-                        setRejectFor(row);
-                        setError("");
-                      }}
-                    >
-                      <XCircle size={15} /> رفض
-                    </Btn>
-                    <Btn
-                      variant="gold"
-                      onClick={() => decide.mutate({ id: row.id, decision: "approved", reason: "" })}
-                      disabled={decide.isPending}
-                    >
-                      <CheckCircle2 size={15} /> اعتماد وتعميد إلكتروني
-                    </Btn>
-                  </>
-                )}
+                <Btn
+                  variant="danger"
+                  onClick={() => {
+                    setRejectFor(row);
+                    setError("");
+                  }}
+                >
+                  <XCircle size={15} /> رفض
+                </Btn>
+                <Btn
+                  variant="gold"
+                  onClick={() => decide.mutate({ id: row.id, decision: "approved", reason: "" })}
+                  disabled={decide.isPending}
+                >
+                  <CheckCircle2 size={15} /> اعتماد وتعميد إلكتروني
+                </Btn>
               </div>
             </div>
           </article>
@@ -941,14 +1029,28 @@ export function Approval() {
       </div>
       {decided.length > 0 && (
         <section>
-          <h3 className="mb-2 font-bold text-[var(--dim)]">قرارات سابقة</h3>
+          <h3 className="mb-2 font-bold text-[var(--dim)]">
+            قرارات سابقة — العروض المعتمدة تظهر هنا ببياناتها (العميل،
+            الفرع، الإجمالي، الحالة) وتُحوَّل تلقائياً إلى إدارة الحسابات
+          </h3>
           <div className="space-y-2">
             {decided.map((row) => {
               const st = QUOTATION_STATUS[row.status];
+              const approved =
+                row.status === "gm_approved" || row.status === "financially_approved";
               return (
                 <div key={row.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-sm">
                   <span>
-                    <span className="font-mono font-bold">{row.serial}</span> — {row.clientName} — {fmt(row.total)}
+                    <span className="font-mono font-bold">{row.serial}</span> — {row.clientName}
+                    {row.branchName ? ` — فرع: ${row.branchName}` : ""} — {fmt(row.total)}
+                    {row.kind === "preliminary" && (
+                      <span className="mr-2 rounded-full bg-amber-200 px-2 py-0.5 text-xs font-bold text-amber-900">مبدئي</span>
+                    )}
+                    {approved && (
+                      <span className="text-emerald-700 dark:text-emerald-300">
+                        {" "}— معتمد، حُوِّل تلقائياً إلى إدارة الحسابات لبدء صرف المواد
+                      </span>
+                    )}
                   </span>
                   {st && <Badge tone={st.tone}>{st.label}</Badge>}
                 </div>

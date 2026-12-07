@@ -4,7 +4,8 @@
 //   المهمة → معاينة موقع (صورة) → قبول المعاينة → عرض سعر → إرسال → قبول
 //   العميل → اعتماد المدير العام → صرف مواد → اعتماد مالي → فاتورة
 //   INV-0001 → ميزان مراجعة متوازن → تحصيل → مرتجع → رصيد نهائي)، الترقيم
-//   المتسلسل، مراجعة R2 برقم جديد، ورفض الصلاحيات (فني يحاول الاعتماد،
+//   المتسلسل، مراجعة R2 برقم جديد فاضية تماماً (v001.005 — تُملأ قبل
+//   الإرسال؛ وإرسالها فاضية مرفوض)، ورفض الصلاحيات (فني يحاول الاعتماد،
 //   تعديل الإعدادات، إضافة مستخدمين؛ حذف حساب 1؛ اسم مستخدم مكرر)، ثم
 //   الزيارات الشهرية (تواريخ هجرية للعقود، توليد 13 زيارة لعقد صيانة،
 //   دورة الإشعار → إسناد → قبول → ملاحظات → عرض سعر، مسار الرفض وإعادة
@@ -18,12 +19,17 @@
 // - دخول خاطئ في النظام المدمج يرمي خطأ من المعالج (500 مع رسالة عربية)،
 //   لا يعيد 200 مع ok:false كما في نظام 1 — الفحص يعكس سلوك المعاينة.
 // - لا يقرأ ولا يكتب kma_records أو mshry_records أو nzm1_* إطلاقًا.
-// - لا يوجد أي ترحيل بيانات هنا: الاختبار على قاعدة فارغة فقط.
+// - تكيف R02 (2026-12-07): دخول 1/1 بكلمة مرور محظور في هذه الجولة —
+//   يُستبدل بمدير اختبار بذري (admintest، يُزرع مباشرة في القاعدة كما في
+//   مجموعة المراجعة)؛ والحساب 1 يُفحص قراءةً فقط 22/22. بعد التصفير
+//   يُعاد زرع admintest والدخول به من جديد لأن التصفير يمسح كل المستخدمين
+//   عدا الحساب 1. باقي الفحوص بلا تغيير (178 فحصاً).
 // - لا يطبع أي سر (DATABASE_URL / JWT_SECRET لا يظهران أبدًا).
 // الاستخدام: node tests/test-local.js
 const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
+const { hashPassword } = require("../api/mrg-crypto");
 
 // @vercel/postgres تقرأ POSTGRES_URL؛ في بيئة الاختبار المحلية يوجد DATABASE_URL فقط.
 if (!process.env.POSTGRES_URL && process.env.DATABASE_URL) {
@@ -211,6 +217,7 @@ const TINY_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42m
 async function main() {
   await runSchema();
   const server = await startServer();
+  const { db } = require("@vercel/postgres");
   try {
     const health = await waitHealth();
     check("GET /api/health يعيد ok + postgres", health.ok === true && health.db === "postgres", JSON.stringify(health));
@@ -237,12 +244,23 @@ async function main() {
     const bad = await call("login", { username: "1", password: "x" });
     check("دخول 1/خطأ مرفوض برسالة (500 بلا توكن)", bad.status === 500 && bad.error && typeof bad.error.message === "string" && !bad.data, "status=" + bad.status + " " + JSON.stringify(bad.error || bad.data));
 
-    // دخول صحيح
-    const login = await call("login", { username: "1", password: "1" });
-    const token = login.data && login.data.token;
-    check("دخول 1/1 ناجح + JWT", login.status === 200 && login.data.user && login.data.user.role === "admin" && typeof token === "string" && token.split(".").length === 3, JSON.stringify(login.data && { user: login.data.user }));
+    // دخول صحيح — تكيف R02: بلا دخول 1/1 بكلمة مرور إطلاقاً. مدير اختبار
+    // بذري (admintest) يُزرع مباشرة في القاعدة ويدخل به الاختبار؛ والحساب 1
+    // يُفحص قراءةً فقط (22/22) عبر listUsers أدناه.
+    const ALL_PERMS = ["dashboard","projects","clients","reps","my_tasks","quotations","approval","disbursement","returns","contracts","contract_template_edit","visits","visit_survey","finance_approval","accounts","reports","items","audit","users","hr","notifications","settings"];
+    await db.query(
+      `INSERT INTO mrg_users (username, password_hash, full_name, role, phone, permissions, active, rev)
+       VALUES ($1,$2,$3,'admin','', $4, TRUE, 1)`,
+      ["admintest", hashPassword("admintest-local-only"), "مدير اختبار محلي", JSON.stringify(ALL_PERMS)],
+    );
+    const login = await call("login", { username: "admintest", password: "admintest-local-only" });
+    let token = login.data && login.data.token;
+    check("دخول مدير الاختبار admintest ناجح + JWT", login.status === 200 && login.data.user && login.data.user.role === "admin" && typeof token === "string" && token.split(".").length === 3, JSON.stringify(login.data && { user: login.data.user }));
     if (!token) throw new Error("no token — cannot continue");
-    check("دخول 1/1: المستخدم مدير النظام بصلاحيات 22/22", login.data.user.fullName === "مدير النظام" && Array.isArray(login.data.user.permissions) && login.data.user.permissions.length === 22, JSON.stringify(login.data.user.permissions));
+    check("دخول admintest: مدير نظام بصلاحيات 22/22", Array.isArray(login.data.user.permissions) && login.data.user.permissions.length === 22, JSON.stringify(login.data.user.permissions));
+    const users0 = await call("listUsers", {}, token);
+    const admin0 = users0.status === 200 && users0.data.users.find((u) => u.username === "1");
+    check("الحساب 1 قراءة فقط: مدير النظام بصلاحيات 22/22 (بلا دخول به)", !!admin0 && admin0.role === "admin" && admin0.permissions.length === 22, JSON.stringify(admin0));
 
     // لوحة المتابعة + الإعدادات (بدل bootstrap — لا يوجد bootstrap في المدمج)
     const dash0 = await call("getDashboard", {}, token);
@@ -604,6 +622,12 @@ async function main() {
     const delOther = await call("deleteContract", { id: ctrOther.data.id }, token);
     check("حذف عقد له فاتورة (عرضه Q-0001) مرفوض", delOther.status !== 200, "status=" + delOther.status);
     // عقد قابل للحذف: اعتماد Q-0003 (R2) حتى التعميد دون اعتماد مالي.
+    // v001.005 (بند 6): المراجعة الجديدة فاضية — تُملأ بنودها أولًا
+    // (تحرير المسودة) قبل الإرسال؛ وإرسالها فاضية مرفوض من الخادم.
+    const sentEmpty = await call("sendQuotation", { id: rev.data.id }, token);
+    check("إرسال المراجعة الفاضية (بلا بنود) مرفوض", sentEmpty.status !== 200, "status=" + sentEmpty.status);
+    const fillRev = await call("updateQuotation", { id: rev.data.id, items: [{ itemId: null, name: "بند اختبار", unit: "حبة", qty: 1, unitPrice: 100 }], maintenanceIncluded: false, maintenanceType: "", maintenanceAmount: 0, maintenanceMonths: 0 }, token);
+    check("ملء المراجعة الفاضية ببند واحد ينجح", fillRev.status === 200 && fillRev.data.ok === true, JSON.stringify(fillRev.data || fillRev.error));
     const sent3 = await call("sendQuotation", { id: rev.data.id }, token);
     const cdec3 = await call("clientDecision", { id: rev.data.id, decision: "accepted", note: "" }, token);
     const gm3 = await call("gmDecision", { id: rev.data.id, decision: "approved", reason: "" }, token);
@@ -730,10 +754,21 @@ async function main() {
     check("التصفير بكود خاطئ مرفوض", resetBad.status !== 200, "status=" + resetBad.status);
     const reset = await call("resetSystem", { code: "1805" }, token);
     check("تصفير النظام بكود 1805", reset.status === 200 && reset.data.ok === true, JSON.stringify(reset.data));
+    // تكيف R02: التصفير مسح مدير الاختبار مع باقي المستخدمين (بقي الحساب 1
+    // فقط) فمات توكنه — يُعاد زرعه مباشرة في القاعدة ويدخل به من جديد،
+    // بلا دخول 1/1 إطلاقاً، لتكملة فحوص ما بعد التصفير.
+    await db.query(
+      `INSERT INTO mrg_users (username, password_hash, full_name, role, phone, permissions, active, rev)
+       VALUES ($1,$2,$3,'admin','', $4, TRUE, 1)`,
+      ["admintest", hashPassword("admintest-local-only"), "مدير اختبار محلي", JSON.stringify(ALL_PERMS)],
+    );
+    const loginAfter = await call("login", { username: "admintest", password: "admintest-local-only" });
+    token = loginAfter.data && loginAfter.data.token;
+    check("بعد التصفير: دخول مدير الاختبار المعاد زرعه ناجح", loginAfter.status === 200 && typeof token === "string", "status=" + loginAfter.status);
     const dash2 = await call("getDashboard", {}, token);
     check("بعد التصفير: أصفار مجددًا", dash2.status === 200 && dash2.data.projectsCount === 0 && dash2.data.clientsCount === 0 && dash2.data.quotationsCount === 0, JSON.stringify(dash2.data));
     const usersAfter = await call("listUsers", {}, token);
-    check("بعد التصفير: المستخدمون = مدير النظام (1) فقط", usersAfter.status === 200 && usersAfter.data.users.length === 1 && usersAfter.data.users[0].username === "1", JSON.stringify(usersAfter.data.users));
+    check("بعد التصفير: المستخدمون = مدير النظام (1) + مدير الاختبار المعاد زرعه (تكيف R02 بدل دخول 1/1)", usersAfter.status === 200 && usersAfter.data.users.length === 2 && usersAfter.data.users.some((u) => u.username === "1") && usersAfter.data.users.some((u) => u.username === "admintest"), JSON.stringify(usersAfter.data.users));
     const led3 = await call("getLedger", {}, token);
     check("بعد التصفير: ميزان المراجعة صفر ومتوازن + دليل الحسابات 13", led3.status === 200 && led3.data.totalDebit === 0 && led3.data.totalCredit === 0 && led3.data.accounts.length === 13, JSON.stringify(led3.data && { totalDebit: led3.data.totalDebit, totalCredit: led3.data.totalCredit, accounts: led3.data.accounts.length }));
     const settings2 = await call("getSettings", {}, token);

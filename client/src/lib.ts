@@ -6,7 +6,7 @@ export type SessionUser = ApiResponse<typeof api, "me">["user"];
 export type Session = { token: string; user: SessionUser };
 
 // إصدار النظام — يُعرض في الشريط الجانبي، ويُحدَّث مع كل تعديل على النظام.
-export const APP_VERSION = "001.004";
+export const APP_VERSION = "001.005";
 
 export type ScreenKey =
   | "dashboard"
@@ -97,7 +97,7 @@ export const QUOTATION_KIND: Record<string, { label: string; tone: string }> = {
 export const QUOTATION_STATUS: Record<string, { label: string; tone: string }> = {
   draft: { label: "مسودة", tone: "bg-slate-200 text-slate-800" },
   sent: { label: "مُرسل للعميل", tone: "bg-sky-200 text-sky-900" },
-  client_accepted: { label: "قبله العميل", tone: "bg-teal-200 text-teal-900" },
+  client_accepted: { label: "معتمد من العميل", tone: "bg-teal-200 text-teal-900" },
   client_rejected: { label: "ملغي — رفضه العميل", tone: "bg-red-200 text-red-900" },
   gm_approved: { label: "معمّد من المدير العام", tone: "bg-indigo-200 text-indigo-900" },
   gm_rejected: { label: "رفض المدير العام التعميد", tone: "bg-red-300 text-red-950" },
@@ -132,6 +132,9 @@ export const AUDIT_ACTION_LABELS: Record<string, string> = {
   set_default_template: "تعيين قالب عقد افتراضي",
   create_project: "إنشاء مشروع",
   update_project: "تعديل مشروع",
+  update_project_denied: "محاولة تعديل مشروع مقيّد مرفوضة",
+  set_no_assignment_denied: "محاولة تبديل «عدم الإسناد» لمشروع مقيّد مرفوضة",
+  assign_technicians_denied: "محاولة إسناد فنيين لمشروع مقيّد مرفوضة",
   delete_project: "حذف مشروع",
   assign_technicians: "إسناد فنيين",
   remove_assignment: "إزالة إسناد",
@@ -227,6 +230,11 @@ export function waLink(phone: string, text: string): string {
   const p = normalizePhone(phone);
   return `https://wa.me/${p}?text=${encodeURIComponent(text)}`;
 }
+
+// رسالة قفل المشروع المقيّد (v001.005 — د-20): نص واحد موحّد في الواجهة
+// والخادم، حتى لا يرى المستخدم رسالتين مختلفتين لنفس المنع.
+export const PROJECT_LOCKED_TEXT =
+  "هذا المشروع مقيّد — صدر له عرض سعر، ولا يقبل أي تعديل في شاشة إدارة المشاريع. للتعديل على العرض راجع شاشة عروض الأسعار.";
 
 export function downloadTextFile(filename: string, content: string, mime = "text/plain;charset=utf-8") {
   const blob = new Blob([content], { type: mime });

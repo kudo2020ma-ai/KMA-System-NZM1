@@ -54,6 +54,9 @@ export const clients = pgTable("mrg_clients", {
   subNumber: text("sub_number").notNull().default(""),
   postalCode: text("postal_code").notNull().default(""),
   address: text("address").notNull().default(""),
+  // v001.005 (بند 1): رابط موقع العميل من الخريطة — يُنسخ ويُحوَّل إلى
+  // باركود في الواجهة؛ حقل تشغيلي بحت، لا يُخزَّن في أي مستند ولا أثر مالي له.
+  locationUrl: text("location_url").notNull().default(""),
   openingBalance: doublePrecision("opening_balance").notNull().default(0),
   createdAt: ts("created_at"),
 });
@@ -95,6 +98,10 @@ export const clientBranches = pgTable("mrg_client_branches", {
   subNumber: text("sub_number").notNull().default(""),
   postalCode: text("postal_code").notNull().default(""),
   address: text("address").notNull().default(""),
+  // v001.005 (بند 1): جوال الفرع + رابط موقعه من الخريطة (باركود) —
+  // حقول تشغيلية بحتة؛ الضريبي/السجل موروثان من العميل الأب ولا يُخزنان هنا.
+  phone: text("phone").notNull().default(""),
+  locationUrl: text("location_url").notNull().default(""),
   createdAt: ts("created_at"),
 });
 
@@ -161,6 +168,10 @@ export const quotations = pgTable("mrg_quotations", {
   // v001.004 (ق-001): 'assigned' = عرض يُسند للفنيين (الافتراضي؛ وكل
   // العروض القديمة تُعامل assigned) | 'preliminary' = عرض مبدئي.
   kind: text("kind").notNull().default("assigned"),
+  // v001.005 (ق-010): مصدر العرض — 'project' = عرض المشروع الوحيد
+  // (يخضع لحارس العرض الواحد) | 'visit' = عرض تشغيلي من زيارة منجزة
+  // (مستثنى من حارس العرض الواحد؛ للعرض لاحق مرتبط بعقد قائم).
+  origin: text("origin").notNull().default("project"),
   // v001.004 (ق-003): الفرع الذي صدر له العرض (NULL = عنوان العميل الأب).
   branchId: integer("branch_id"),
   status: text("status").notNull().default("draft"),

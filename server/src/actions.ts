@@ -226,6 +226,7 @@ async function ensureSeed(ctx: Ctx, db: DB) {
   await ensureProjectsSchema(db);
   await ensureBranchesSchema(db);
   await ensureQuotationKindSchema(db);
+  await ensureQuotationOriginSchema(db);
 }
 
 /** The account "1" is always the active system admin with full permissions. */
@@ -514,6 +515,9 @@ async function ensureClientsSchema(db: DB) {
     ALTER TABLE mrg_clients ADD COLUMN IF NOT EXISTS sub_number TEXT NOT NULL DEFAULT ''`);
   await db.execute(sql`
     ALTER TABLE mrg_clients ADD COLUMN IF NOT EXISTS postal_code TEXT NOT NULL DEFAULT ''`);
+  // v001.005 (بند 1): رابط موقع العميل من الخريطة (باركود) — تشغيلي بحت.
+  await db.execute(sql`
+    ALTER TABLE mrg_clients ADD COLUMN IF NOT EXISTS location_url TEXT NOT NULL DEFAULT ''`);
 }
 
 /** v001.003 (ملاحظة 2): عنوان العقد والسجل التجاري على mrg_contracts. Idempotent. */
@@ -548,8 +552,15 @@ async function ensureBranchesSchema(db: DB) {
       sub_number TEXT NOT NULL DEFAULT '',
       postal_code TEXT NOT NULL DEFAULT '',
       address TEXT NOT NULL DEFAULT '',
+      phone TEXT NOT NULL DEFAULT '',
+      location_url TEXT NOT NULL DEFAULT '',
       created_at TIMESTAMPTZ NOT NULL DEFAULT now()
     )`);
+  // v001.005 (بند 1): جوال الفرع + رابط موقعه — لترقية قواعد 001.004 القائمة.
+  await db.execute(sql`
+    ALTER TABLE mrg_client_branches ADD COLUMN IF NOT EXISTS phone TEXT NOT NULL DEFAULT ''`);
+  await db.execute(sql`
+    ALTER TABLE mrg_client_branches ADD COLUMN IF NOT EXISTS location_url TEXT NOT NULL DEFAULT ''`);
   await db.execute(sql`
     CREATE INDEX IF NOT EXISTS idx_mrg_client_branches_client ON mrg_client_branches (client_id)`);
   // E-07: بلا اسمين متماثلين لعميل واحد.
@@ -578,6 +589,123 @@ async function ensureQuotationKindSchema(db: DB) {
         ALTER TABLE mrg_quotations ADD CONSTRAINT mrg_quotations_kind_check CHECK (kind IN ('assigned', 'preliminary'));
       END IF;
     END $$`);
+}
+
+/** v001.005 (ق-010): عمود origin على mrg_quotations + قيد مصدر صريح. Idempotent. */
+async function ensureQuotationOriginSchema(db: DB) {
+  await db.execute(sql`
+    ALTER TABLE mrg_quotations ADD COLUMN IF NOT EXISTS origin TEXT NOT NULL DEFAULT 'project'`);
+  await db.execute(sql`
+    DO $$
+    BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'mrg_quotations_origin_check') THEN
+        ALTER TABLE mrg_quotations ADD CONSTRAINT mrg_quotations_origin_check CHECK (origin IN ('project', 'visit'));
+      END IF;
+    END $$`);
+  await db.execute(sql`
+    CREATE INDEX IF NOT EXISTS idx_mrg_quotations_project_origin ON mrg_quotations (project_id, origin)`);
+}
+
+// ------------------------------------------------------- v001.005 — حراس القفل والعرض الواحد (بند 7، ق-011..ق-013)
+/**
+ * قفل المشروع (ق-011): بعد إنشاء أي عرض سعر للمشروع — أي نوع، أي حالة،
+ * وأي مصدر، بما فيه المراجعة المستبدَلة — يُقفل المشروع في شاشة إدارة
+ * المشاريع: لا تعديل (updateProject) ولا تبديل «عدم الإسناد»
+ * (setNoAssignment) ولا إسناد فنيين جدد (assignTechnicians).
+ * القفل مُشتق من وجود العرض نفسه، لا من عمود حالة — فلا يمكن أن
+ * يُنسى مفتوحاً ولا أن يُفتح بأثر رجعي.
+ * ما لا يقفله القفل أبداً: تعديل مسودة العرض نفسها، إصدار مراجعة،
+ * الإرسال/الرد/التعميد/الصرف/الاعتماد المالي/الفاتورة/الدفعات،
+ * ومهام الفنيين المسندين أصلاً (قبول المهمة، المعاينة، الاستبيان).
+ */
+async function assertProjectEditable(
+  db: DB,
+  projectId: number,
+  deny?: { caller: { id: number; username: string }; action: string; detail: string },
+) {
+  const quotes = await db
+    .select()
+    .from(schema.quotations)
+    .where(eq(schema.quotations.projectId, projectId));
+  if (quotes.length > 0) {
+    // ق-م06: كل رفض قفل يُسجَّل في التدقيق قبل رمي الخطأ.
+    if (deny) await audit(db, deny.caller.id, deny.caller.username, deny.action, deny.detail);
+    throw new Error(
+      "هذا المشروع مقيّد — صدر له عرض سعر، ولا يقبل أي تعديل في شاشة إدارة المشاريع. للتعديل على العرض راجع شاشة عروض الأسعار.",
+    );
+  }
+}
+
+/**
+ * حارس العرض الواحد (ق-012 + د-25 — ق-ر03/ق-دمج-ر05): «قبل المعاينة» معناها
+ * عرض السعر: المشروع الذي قَبِل عرض السعر لا يُعمل له إلا عرض مسند واحد.
+ * عرض مشروع واحد (origin='project') من كل نوع لكل مشروع —
+ * عرض مسند (assigned) واحد وعرض مبدئي واحد كحد أقصى. المراجعات
+ * (R2+) لا تُحتسب (تحل محل الأصل ولا تضيف عرضاً)، وعروض الزيارات
+ * (origin='visit') مستثناة صراحةً (عمل لاحق على عقد قائم).
+ * بعد قبول المبدئي (وتعميدِه الآن بموجب ق-ر02) يجوز مسند واحد فقط؛
+ * وبعد وجود المسند فلا مسند ثانٍ ولا مبدئي جديد؛ والمراجعات (R2+)
+ * للسلسلة الواحدة هي طريق إعادة التسعير الوحيد.
+ */
+async function assertSingleRootQuotation(
+  db: DB,
+  projectId: number,
+  kind: "assigned" | "preliminary",
+) {
+  const roots = await db
+    .select()
+    .from(schema.quotations)
+    .where(
+      and(
+        eq(schema.quotations.projectId, projectId),
+        eq(schema.quotations.revision, "R1"),
+        eq(schema.quotations.origin, "project"),
+      ),
+    );
+  if (kind === "assigned") {
+    if (roots.some((q) => (q.kind ?? "assigned") === "assigned")) {
+      throw new Error(
+        "المشروع قَبِل عرض السعر — لا يُعمل له إلا عرض مسند واحد (عرض سعر واحد فقط لهذا المشروع)؛ أُنشئ له عرض مسند مسبقاً، استخدم المراجعة لإعادة التسعير",
+      );
+    }
+  } else {
+    if (roots.some((q) => (q.kind ?? "assigned") === "assigned")) {
+      throw new Error(
+        "يوجد عرض سعر مسند لهذا المشروع — لا يُنشأ عرض مبدئي بعده",
+      );
+    }
+    if (roots.some((q) => (q.kind ?? "assigned") === "preliminary")) {
+      throw new Error(
+        "يوجد عرض سعر مبدئي واحد لهذا المشروع — استخدم المراجعة لإعادة التسعير",
+      );
+    }
+  }
+}
+
+/**
+ * حارس العرض الفارغ (ق-009/F-01): عرض بلا بنود أو بإجمالي صفر لا
+ * يُرسل ولا يمرّ في التعميد ولا في الاعتماد المالي — وإلا صدرت
+ * فاتورة بقيمة صفر (كان فحص اكتمال الصرف في approveFinancial يمرّ
+ * فراغياً بلا بنود). المراجعة الفارغة وعرض الزيارة يُملآن أولاً عبر
+ * updateQuotation. ملاحظة: المنع هنا على العرض الفارغ (ق-009) في
+ * النقاط الثلاث؛ أما المبدئي المملوء المقبول من العميل فيُعمَّد
+ * (ق-013 المراجَع).
+ */
+async function assertQuotationNotEmpty(db: DB, quotationId: number) {
+  const lines = await db
+    .select()
+    .from(schema.quotationItems)
+    .where(eq(schema.quotationItems.quotationId, quotationId));
+  if (lines.length === 0) {
+    throw new Error("عرض السعر فارغ — أدخل بنوده أولاً قبل المتابعة");
+  }
+  const quoteRows = await db
+    .select()
+    .from(schema.quotations)
+    .where(eq(schema.quotations.id, quotationId));
+  if (!quoteRows[0] || quoteRows[0].total <= 0) {
+    throw new Error("عرض السعر بإجمالي صفر — أدخل بنوده وأسعارها أولاً قبل المتابعة");
+  }
 }
 
 /**
@@ -1336,6 +1464,7 @@ export const Actions = {
           subNumber: z.string(),
           postalCode: z.string(),
           address: z.string(),
+          locationUrl: z.string(),
           openingBalance: z.number(),
           contractsCount: z.number(),
           createdAt: z.string(),
@@ -1369,6 +1498,10 @@ export const Actions = {
       return {
         clients: rows.map((c) => ({
           id: c.id,
+          // ق-ر01 (ق-م05 — من A): رقم العميل تلقائي متسلسل بلا تكرار —
+          // يُشتق من معرّف قاعدة البيانات (مفتاح أساسي لا يُعاد
+          // استخدامه بعد الحذف)، ولا يوجد أي مسار API يقبل رقماً
+          // يدوياً (createClient وupdateClient بلا حقل رقم إطلاقاً).
           code: `CL-${String(c.id).padStart(4, "0")}`,
           name: c.name,
           clientType: c.clientType,
@@ -1383,6 +1516,7 @@ export const Actions = {
           subNumber: c.subNumber,
           postalCode: c.postalCode,
           address: c.address,
+          locationUrl: c.locationUrl ?? "",
           openingBalance: c.openingBalance,
           contractsCount: contractsByClient.get(c.id) ?? 0,
           createdAt: c.createdAt.toISOString(),
@@ -1407,12 +1541,17 @@ export const Actions = {
       buildingNumber: z.string().max(20).default(""),
       subNumber: z.string().max(20).default(""),
       postalCode: z.string().max(20).default(""),
+      // v001.005 (بند 1): رابط موقع العميل من الخريطة — اختياري، تشغيلي بحت.
+      locationUrl: z.string().max(500).default(""),
     }),
     response: z.object({ id: z.number() }),
     async handler(ctx, args) {
       const db = ctx.db;
       const caller = await getAuth(ctx, args.token);
       requireAnyPerm(caller, ["projects", "clients"]);
+      // ق-ر01 (ق-م05 — من A): لا يقبل هذا الأكشن أي رقم عميل —
+      // مخطط الطلب بلا حقل رقم إطلاقاً، والرقم يُشتق تلقائياً في
+      // listClients من معرّف الصف (CL-<id>)، متسلسلاً بلا تكرار.
       await ensureClientsSchema(db);
       const inserted = await db
         .insert(schema.clients)
@@ -1429,6 +1568,7 @@ export const Actions = {
           buildingNumber: args.buildingNumber,
           subNumber: args.subNumber,
           postalCode: args.postalCode,
+          locationUrl: args.locationUrl,
           address: composeAddress([args.city, args.district, args.street, args.buildingNumber]),
         })
         .returning({ id: schema.clients.id });
@@ -1446,17 +1586,18 @@ export const Actions = {
       token: tokenField,
       id: z.number().int().positive(),
       name: z.string().trim().min(1).max(160),
-      clientType: z.enum(["شركة", "مؤسسة", "جهة حكومية", "فرد (شخص)"]).default("شركة"),
-      phone: z.string().max(30).default(""),
+      clientType: z.enum(["شركة", "مؤسسة", "جهة حكومية", "فرد (شخص)"]).optional(),
+      phone: z.string().max(30).optional(),
       crNumber: z.string().max(40).default(""),
       taxNumber: z.string().max(40).default(""),
-      email: z.string().max(120).default(""),
+      email: z.string().max(120).optional(),
       city: z.string().max(80).default(""),
       district: z.string().max(80).default(""),
       street: z.string().max(120).default(""),
       buildingNumber: z.string().max(20).default(""),
       subNumber: z.string().max(20).default(""),
       postalCode: z.string().max(20).default(""),
+      locationUrl: z.string().max(500).optional(),
     }),
     response: okSchema,
     handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
@@ -1468,17 +1609,18 @@ export const Actions = {
         .update(schema.clients)
         .set({
           name: args.name,
-          clientType: args.clientType,
-          phone: args.phone,
+          ...(args.clientType !== undefined ? { clientType: args.clientType } : {}),
+          ...(args.phone !== undefined ? { phone: args.phone } : {}),
           crNumber: args.crNumber,
           taxNumber: args.taxNumber,
-          email: args.email,
+          ...(args.email !== undefined ? { email: args.email } : {}),
           city: args.city,
           district: args.district,
           street: args.street,
           buildingNumber: args.buildingNumber,
           subNumber: args.subNumber,
           postalCode: args.postalCode,
+          ...(args.locationUrl !== undefined ? { locationUrl: args.locationUrl } : {}),
           address: composeAddress([args.city, args.district, args.street, args.buildingNumber]),
         })
         .where(eq(schema.clients.id, args.id));
@@ -1542,6 +1684,8 @@ export const Actions = {
           subNumber: z.string(),
           postalCode: z.string(),
           address: z.string(),
+          phone: z.string(),
+          locationUrl: z.string(),
           taxNumber: z.string(),
           crNumber: z.string(),
           createdAt: z.string(),
@@ -1576,6 +1720,8 @@ export const Actions = {
           subNumber: b.subNumber,
           postalCode: b.postalCode,
           address: b.address,
+          phone: b.phone ?? "",
+          locationUrl: b.locationUrl ?? "",
           taxNumber: client.taxNumber,
           crNumber: client.crNumber,
           createdAt: b.createdAt.toISOString(),
@@ -1596,6 +1742,9 @@ export const Actions = {
       buildingNumber: z.string().max(20).default(""),
       subNumber: z.string().max(20).default(""),
       postalCode: z.string().max(20).default(""),
+      // v001.005 (بند 1): جوال الفرع + رابط موقعه من الخريطة (باركود).
+      phone: z.string().max(30).default(""),
+      locationUrl: z.string().max(500).default(""),
     }),
     response: z.object({ id: z.number() }),
     async handler(ctx, args) {
@@ -1632,6 +1781,8 @@ export const Actions = {
             buildingNumber: args.buildingNumber,
             subNumber: args.subNumber,
             postalCode: args.postalCode,
+            phone: args.phone,
+            locationUrl: args.locationUrl,
             address: composeAddress([args.city, args.district, args.street, args.buildingNumber]),
           })
           .returning({ id: schema.clientBranches.id });
@@ -1661,6 +1812,8 @@ export const Actions = {
       buildingNumber: z.string().max(20).default(""),
       subNumber: z.string().max(20).default(""),
       postalCode: z.string().max(20).default(""),
+      phone: z.string().max(30).optional(),
+      locationUrl: z.string().max(500).optional(),
     }),
     response: okSchema,
     handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
@@ -1696,6 +1849,8 @@ export const Actions = {
           buildingNumber: args.buildingNumber,
           subNumber: args.subNumber,
           postalCode: args.postalCode,
+          ...(args.phone !== undefined ? { phone: args.phone } : {}),
+          ...(args.locationUrl !== undefined ? { locationUrl: args.locationUrl } : {}),
           address: composeAddress([args.city, args.district, args.street, args.buildingNumber]),
         })
         .where(eq(schema.clientBranches.id, args.id));
@@ -2114,6 +2269,12 @@ export const Actions = {
           decidedByName: z.string(),
           decidedAt: z.string().nullable(),
           noAssignment: z.boolean(),
+          // v001.005 (ق-011): مقفل بعد إنشاء أي عرض سعر له.
+          locked: z.boolean(),
+          // ق-م06: hasQuotation مرادف locked لواجهة C؛ hasLiveQuotation
+          // (عرض حي غير مستبدَل) لواجهة A في قائمة إنشاء العرض.
+          hasQuotation: z.boolean(),
+          hasLiveQuotation: z.boolean(),
           createdAt: z.string(),
           assignments: z.array(
             z.object({
@@ -2140,6 +2301,11 @@ export const Actions = {
       const clientRows = await db.select().from(schema.clients);
       const userRows = await db.select().from(schema.users);
       const assignmentRows = await db.select().from(schema.assignments);
+      const quoteRows = await db.select().from(schema.quotations);
+      const lockedProjectIds = new Set(quoteRows.map((q) => q.projectId));
+      const liveQuotationProjectIds = new Set(
+        quoteRows.filter((q) => !q.supersededBy).map((q) => q.projectId),
+      );
       const clientById = new Map(clientRows.map((c) => [c.id, c]));
       const userById = new Map(userRows.map((u) => [u.id, u]));
       return {
@@ -2160,6 +2326,9 @@ export const Actions = {
             decidedByName: p.decidedByName,
             decidedAt: p.decidedAt ? p.decidedAt.toISOString() : null,
             noAssignment: p.noAssignment,
+            locked: lockedProjectIds.has(p.id),
+            hasQuotation: lockedProjectIds.has(p.id),
+            hasLiveQuotation: liveQuotationProjectIds.has(p.id),
             createdAt: p.createdAt.toISOString(),
             assignments: assignmentRows
               .filter((a) => a.projectId === p.id)
@@ -2262,6 +2431,9 @@ export const Actions = {
         .where(eq(schema.projects.id, args.id));
       const project = rows[0];
       if (!project) throw new Error("المشروع غير موجود");
+      // v001.005 (ق-011): المشروع المقفل (أُنشئ له عرض سعر) لا يُعدَّل
+      // في شاشة إدارة المشاريع — لا بأثر رجعي على مستندات صادرة.
+      await assertProjectEditable(db, args.id, { caller, action: "update_project_denied", detail: `محاولة تعديل مشروع مقيّد له عرض سعر ${project.serial}` });
       if (args.serial !== project.serial) {
         const used = await db
           .select()
@@ -2331,6 +2503,9 @@ export const Actions = {
         .where(eq(schema.projects.id, args.projectId));
       const project = rows[0];
       if (!project) throw new Error("المشروع غير موجود");
+      // v001.005 (ق-011): لا تبديل «عدم الإسناد» بعد قفل المشروع بعرض سعر —
+      // تبديله كان سيغيّر بوابة إنشاء العروض بأثر رجعي.
+      await assertProjectEditable(db, args.projectId, { caller, action: "set_no_assignment_denied", detail: `محاولة تبديل «عدم الإسناد» لمشروع مقيّد له عرض سعر ${project.serial}` });
       await db
         .update(schema.projects)
         .set({ noAssignment: args.noAssignment })
@@ -2366,6 +2541,9 @@ export const Actions = {
         .where(eq(schema.projects.id, args.projectId));
       const project = projectRows[0];
       if (!project) throw new Error("المشروع غير موجود");
+      // v001.005 (ق-011): لا إسناد فنيين جدد بعد قفل المشروع بعرض سعر —
+      // الفنيون المسندون أصلاً يبقون ويكملون مهامهم (قبول/معاينة/استبيان).
+      await assertProjectEditable(db, args.projectId, { caller, action: "assign_technicians_denied", detail: `محاولة إسناد فنيين جدد لمشروع مقيّد له عرض سعر ${project.serial}` });
       const clientRows = await db
         .select()
         .from(schema.clients)
@@ -2489,6 +2667,10 @@ export const Actions = {
           clientName: z.string(),
           clientPhone: z.string(),
           clientAddress: z.string(),
+          // v001.005 (بند 1): رابط موقع العميل أو فرع عرضه (QR يمسحه
+          // الفني عند إسناد عرض السعر إليه) + اسم الفرع.
+          locationUrl: z.string(),
+          branchName: z.string(),
           technicianId: z.number(),
           technicianName: z.string(),
           acceptedAt: z.string().nullable(),
@@ -2513,15 +2695,27 @@ export const Actions = {
       const clientRows = await db.select().from(schema.clients);
       const userRows = await db.select().from(schema.users);
       const mediaRows = await db.select().from(schema.siteMedia);
+      const quoteRows = await db.select().from(schema.quotations);
+      const branchRows = await db.select().from(schema.clientBranches);
       const projectById = new Map(projectRows.map((p) => [p.id, p]));
       const clientById = new Map(clientRows.map((c) => [c.id, c]));
       const userById = new Map(userRows.map((u) => [u.id, u]));
+      const branchById = new Map(branchRows.map((b) => [b.id, b]));
+      // أحدث عرض حي للمشروع يحدد موقع الفني — فرعه إن كان له فرع
+      // برابط موقع، وإلا رابط موقع العميل.
+      const latestQuoteByProject = new Map<number, (typeof quoteRows)[number]>();
+      for (const q of [...quoteRows].sort((a, b) => a.id - b.id)) {
+        if (!q.supersededBy) latestQuoteByProject.set(q.projectId, q);
+      }
       const tasks = assignmentRows
         .filter((a) => seeAll || a.technicianId === caller.id)
         .flatMap((a) => {
           const project = projectById.get(a.projectId);
           if (!project) return [];
           const client = clientById.get(project.clientId);
+          const quote = latestQuoteByProject.get(project.id);
+          const branch = quote?.branchId ? branchById.get(quote.branchId) : undefined;
+          const locationUrl = branch?.locationUrl || client?.locationUrl || "";
           return [
             {
               assignmentId: a.id,
@@ -2534,6 +2728,8 @@ export const Actions = {
               clientName: client?.name ?? "—",
               clientPhone: client?.phone ?? "",
               clientAddress: client?.address ?? "",
+              locationUrl,
+              branchName: branch?.name ?? "",
               technicianId: a.technicianId,
               technicianName: userById.get(a.technicianId)?.fullName ?? "—",
               acceptedAt: a.acceptedAt ? a.acceptedAt.toISOString() : null,
@@ -3084,9 +3280,15 @@ export const Actions = {
           clientCrNumber: z.string(),
           // v001.004 (ق-001/ق-003): نوع العرض والفرع.
           kind: z.string(),
+          // v001.005 (ق-010): مصدر العرض ('project' | 'visit').
+          origin: z.string(),
           branchId: z.number().nullable(),
           branchName: z.string(),
           branchAddress: z.string(),
+          // ق-م07: جوال الفرع ورابطا الموقع (الفرع/العميل) لباركود QR في بطاقة العرض.
+          branchPhone: z.string(),
+          branchLocationUrl: z.string(),
+          clientLocationUrl: z.string(),
           status: z.string(),
           taxRate: z.number(),
           subtotal: z.number(),
@@ -3131,6 +3333,7 @@ export const Actions = {
         "accounts",
       ]);
       await ensureQuotationKindSchema(db);
+      await ensureQuotationOriginSchema(db);
       await ensureBranchesSchema(db);
       const quoteRows = await db
         .select()
@@ -3165,12 +3368,20 @@ export const Actions = {
                 .filter((r) => r.quotationItemId === i.id)
                 .reduce((s, r) => s + r.qty, 0),
             }));
-          const returnsValue = round2(
-            items.reduce(
-              (s, i) => s + i.returned * i.unitPrice * (1 + q.taxRate / 100),
-              0,
-            ),
-          );
+          // v001.005-R02 (م-ر02/ق-ر09 — عيب D-R02-1): مرتجع العرض المبدئي
+          // كمية فقط بلا قيد قيمة (لا فاتورة ولا مديونية للمبدئي)، فقيمة
+          // مرتجعه المالية صفر دائماً — وإلا ظهر «مرتجع/صافٍ» في الواجهة
+          // يوهم بتخفيض مديونية غير موجودة. كميات المرتجع نفسها تظهر
+          // في i.returned كما هي.
+          const returnsValue =
+            (q.kind ?? "assigned") === "preliminary"
+              ? 0
+              : round2(
+                  items.reduce(
+                    (s, i) => s + i.returned * i.unitPrice * (1 + q.taxRate / 100),
+                    0,
+                  ),
+                );
           return {
             id: q.id,
             serial: q.serial,
@@ -3185,9 +3396,13 @@ export const Actions = {
             clientTaxNumber: client?.taxNumber ?? "",
             clientCrNumber: client?.crNumber ?? "",
             kind: q.kind ?? "assigned",
+            origin: q.origin ?? "project",
             branchId: q.branchId ?? null,
             branchName: q.branchId ? (branchById.get(q.branchId)?.name ?? "") : "",
             branchAddress: q.branchId ? (branchById.get(q.branchId)?.address ?? "") : "",
+            branchPhone: q.branchId ? (branchById.get(q.branchId)?.phone ?? "") : "",
+            branchLocationUrl: q.branchId ? (branchById.get(q.branchId)?.locationUrl ?? "") : "",
+            clientLocationUrl: client?.locationUrl ?? "",
             status: q.status,
             taxRate: q.taxRate,
             subtotal: q.subtotal,
@@ -3245,6 +3460,7 @@ export const Actions = {
       requirePerm(caller, "quotations");
       await ensureProjectsSchema(db);
       await ensureQuotationKindSchema(db);
+      await ensureQuotationOriginSchema(db);
       await ensureBranchesSchema(db);
       const projectRows = await db
         .select()
@@ -3255,6 +3471,8 @@ export const Actions = {
       if (project.status !== "inspection_accepted" && !project.noAssignment) {
         throw new Error("يُنشأ عرض السعر بعد قبول معاينة الموقع من مدير المشاريع");
       }
+      // v001.005 (ق-012): عرض مشروع واحد من كل نوع لكل مشروع.
+      await assertSingleRootQuotation(db, args.projectId, args.kind);
       // الفرع — إن اختير — يجب أن يتبع عميل هذا المشروع.
       await getBranchForClient(db, args.branchId, project.clientId);
       const settingsRows = await db
@@ -3282,6 +3500,7 @@ export const Actions = {
           revision: "R1",
           projectId: args.projectId,
           kind: args.kind,
+          origin: "project",
           branchId: args.branchId,
           status: "draft",
           taxRate,
@@ -3318,8 +3537,8 @@ export const Actions = {
     request: z.object({
       token: tokenField,
       id: z.number().int().positive(),
-      // v001.004 (ق-003): تغيير الفرع في المسودة (النوع لا يُغيَّر هنا —
-      // التحويل لمبدئي/كامل بأكشن convertQuotationToFull المستقل).
+      // v001.004 (ق-003): تغيير الفرع في المسودة (النوع لا يُغيَّر هنا أبداً —
+      // التحويل أُلغي في v001.005؛ النوع ثابت منذ الإنشاء).
       branchId: z.number().int().positive().nullable().optional(),
       items: z
         .array(
@@ -3402,13 +3621,14 @@ export const Actions = {
 
   createQuotationRevision: defineAction({
     description:
-      "Issues a new revision (R2, R3…) of a quotation: copies it with its lines as a fresh draft with the next revision label, marks the old one superseded and logs it in the audit trail.",
+      "Issues a new EMPTY revision (R2, R3…) of a quotation: a fresh draft with a new serial and the next revision label, NO copied lines, amounts or tax — the user enters the data manually; the original is marked superseded and stays unchanged. (v001.005, بند 6)",
     request: z.object({ token: tokenField, id: z.number().int().positive() }),
     response: z.object({ id: z.number(), serial: z.string(), revision: z.string() }),
     async handler(ctx, args) {
       const db = ctx.db;
       const caller = await getAuth(ctx, args.token);
       requirePerm(caller, "quotations");
+      await ensureQuotationOriginSchema(db);
       const rows = await db
         .select()
         .from(schema.quotations)
@@ -3441,38 +3661,30 @@ export const Actions = {
           serial,
           revision,
           projectId: source.projectId,
-          // v001.004/E-02: المراجعة ترث نوع العرض وفرعه من مصدرها صراحةً —
-          // مراجعة المبدئي تبقى مبدئية، ومراجعة الكامل تبقى كاملة.
+          // v001.005 (ق-008/E-02): المراجعة ترث نوع العرض وفرعه ومصدره
+          // من مصدرها صراحةً — مراجعة المبدئي تبقى مبدئية، ومراجعة
+          // الكامل تبقى كاملة — لكنها فارغة تماماً: بلا بنود وبلا مبالغ
+          // وبلا ضريبة وبلا عقد صيانة منسوخ؛ يُدخل المستخدم البيانات
+          // يدوياً عبر تعديل المسودة (updateQuotation).
           kind: source.kind,
+          origin: source.origin ?? "project",
           branchId: source.branchId ?? null,
           status: "draft",
           taxRate,
-          subtotal: source.subtotal,
-          maintenanceIncluded: source.maintenanceIncluded,
-          maintenanceType: source.maintenanceType,
-          maintenanceAmount: source.maintenanceAmount,
-          maintenanceMonths: source.maintenanceMonths,
-          taxAmount: source.taxAmount,
-          total: source.total,
+          subtotal: 0,
+          maintenanceIncluded: false,
+          maintenanceType: "",
+          maintenanceAmount: 0,
+          maintenanceMonths: 0,
+          taxAmount: 0,
+          total: 0,
           createdBy: caller.id,
         })
         .returning({ id: schema.quotations.id });
       const row = inserted[0];
       if (!row) throw new Error("تعذّر إنشاء المراجعة");
-      const lines = await db
-        .select()
-        .from(schema.quotationItems)
-        .where(eq(schema.quotationItems.quotationId, args.id));
-      for (const line of lines) {
-        await db.insert(schema.quotationItems).values({
-          quotationId: row.id,
-          itemId: line.itemId,
-          name: line.name,
-          unit: line.unit,
-          qty: line.qty,
-          unitPrice: line.unitPrice,
-        });
-      }
+      // v001.005 (بند 6): لا نسخ بنود إطلاقاً — المراجعة الجديدة فارغة.
+      // الأصل يبقى كما هو (بنوده ومبالغه وضريبته) ويُشار إليه مستبدَلاً فقط.
       await db
         .update(schema.quotations)
         .set({ supersededBy: row.id })
@@ -3482,54 +3694,10 @@ export const Actions = {
         caller.id,
         caller.username,
         "quotation_revision",
-        `إصدار مراجعة ${revision} من عرض السعر ${source.serial} ${source.revision} — العرض الجديد ${serial}`,
+        `إصدار مراجعة ${revision} فارغة من عرض السعر ${source.serial} ${source.revision} — العرض الجديد ${serial} بلا بنود وبلا مبالغ؛ الأصل بقي كما هو`,
       );
       ctx.invalidateQueries();
       return { id: row.id, serial, revision };
-    },
-  }),
-
-  convertQuotationToFull: defineAction({
-    description:
-      "Converts a preliminary quotation into a full (assigned) quotation: same serial, only the kind changes; logged in the audit trail.",
-    request: z.object({ token: tokenField, id: z.number().int().positive() }),
-    response: okSchema,
-    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
-      const db = ctx.db;
-      const caller = await getAuth(ctx, args.token);
-      requirePerm(caller, "quotations");
-      await ensureQuotationKindSchema(db);
-      const rows = await db
-        .select()
-        .from(schema.quotations)
-        .where(eq(schema.quotations.id, args.id));
-      const quotation = rows[0];
-      if (!quotation) throw new Error("عرض السعر غير موجود");
-      if ((quotation.kind ?? "assigned") !== "preliminary") {
-        throw new Error("هذا العرض ليس مبدئيًا — التحويل للعروض المبدئية فقط");
-      }
-      // E-05: النافذة المسموحة (draft / sent / client_accepted) فقط؛
-      // أحادي الاتجاه (لا تحويل assigned → preliminary أبداً)؛ بلا أثر مالي.
-      if (
-        quotation.status !== "draft" &&
-        quotation.status !== "sent" &&
-        quotation.status !== "client_accepted"
-      ) {
-        throw new Error("تحويل العرض المبدئي مسموح من المسودة أو المُرسل أو المقبول من العميل فقط");
-      }
-      await db
-        .update(schema.quotations)
-        .set({ kind: "assigned", updatedAt: new Date() })
-        .where(eq(schema.quotations.id, args.id));
-      await audit(
-        db,
-        caller.id,
-        caller.username,
-        "quotation_convert_preliminary_to_assigned",
-        `تحويل عرض السعر المبدئي ${quotation.serial} إلى عرض سعر كامل — بقي الرقم نفسه`,
-      );
-      ctx.invalidateQueries();
-      return { ok: true as const };
     },
   }),
 
@@ -3577,6 +3745,9 @@ export const Actions = {
       if (quotation.status !== "draft") {
         throw new Error("الإرسال يكون من حالة المسودة فقط");
       }
+      // v001.005 (ق-009/F-01): لا يُرسل عرض فارغ (مراجعة فارغة أو عرض
+      // زيارة قبل ملء بنوده) — الإرسال يحرّك العرض في خط السير.
+      await assertQuotationNotEmpty(db, args.id);
       await db
         .update(schema.quotations)
         .set({ status: "sent", updatedAt: new Date() })
@@ -3620,10 +3791,17 @@ export const Actions = {
         .where(eq(schema.quotations.id, args.id));
       if (args.decision === "accepted") {
         const title = "قبل العميل عرض السعر";
-        const body = `قبل العميل عرض السعر ${quotation.serial} بإجمالي ${quotation.total} — بانتظار تعميد المدير العام وبدء تجهيز المواد والعقود`;
+        // ق-013 المراجَع (2026-12-07 — من C): المبدئي المقبول يُعمَّد
+        // ليبدأ صرف المواد — بلا عقد؛ فلا تُذكر العقود في إشعاره.
+        const isPrelim = (quotation.kind ?? "assigned") === "preliminary";
+        const body = isPrelim
+          ? `قبل العميل عرض السعر ${quotation.serial} بإجمالي ${quotation.total} — بانتظار تعميد المدير العام وبدء صرف المواد`
+          : `قبل العميل عرض السعر ${quotation.serial} بإجمالي ${quotation.total} — بانتظار تعميد المدير العام وبدء تجهيز المواد والعقود`;
         await notifyByPermission(db, "approval", title, body, caller.id);
         await notifyByPermission(db, "accounts", title, body, caller.id);
-        await notifyByPermission(db, "contracts", title, body, caller.id);
+        if (!isPrelim) {
+          await notifyByPermission(db, "contracts", title, body, caller.id);
+        }
       }
       await audit(
         db,
@@ -3639,7 +3817,7 @@ export const Actions = {
 
   gmDecision: defineAction({
     description:
-      "GM electronic approval (تعميد) or rejection with reason of a client-accepted quotation; approval auto-creates the maintenance contract and notifies Accounts, storekeeper and Secretariat.",
+      "GM electronic approval (تعميد) or rejection with reason of a client-accepted quotation (assigned or preliminary); approval of an assigned quotation auto-creates the maintenance contract and notifies Accounts, storekeeper and Contracts; approval of a preliminary quotation notifies Disbursement and Accounts only — material disbursement only, no contract, no invoice, no journal entry (ق-ر02/ق-دمج-ر02).",
     request: z.object({
       token: tokenField,
       id: z.number().int().positive(),
@@ -3673,11 +3851,19 @@ export const Actions = {
       if (quotation.status !== "client_accepted") {
         throw new Error("التعميد يكون على عرض قبله العميل فقط");
       }
-      // v001.004 (ق-001): العرض المبدئي لا يُعمَّد ولا ينشئ عقدًا — يُحوَّل
-      // إلى عرض سعر كامل أولًا (بنفس الرقم) من شاشة عروض الأسعار.
-      if ((quotation.kind ?? "assigned") === "preliminary") {
-        throw new Error("العرض المبدئي لا يُعمَّد — حوّله إلى عرض سعر كامل أولًا من شاشة عروض الأسعار");
-      }
+      // v001.005 (ق-009/F-01): لا تعميد لعرض فارغ — التعميد يفتح الصرف
+      // والاعتماد المالي والفاتورة، فلا يصح على عرض بلا بنود.
+      await assertQuotationNotEmpty(db, args.id);
+      // v001.005-REV (ق-013 الجديد — قرار صاحب النظام 2026-12-07):
+      // العرض المبدئي المقبول يُعمَّد الآن ويُحوَّل إلى شاشة التعميد
+      // ليبدأ المحاسب صرف المواد — ويلغي هذا البديلَ السابق بإنشاء
+      // عرض مسند جديد من الصفر؛ زر التحويل يبقى ملغياً (بند 9).
+      // المعالجة المحاسبية (ق-ر02): التعميد هنا حالة سير عمل فقط —
+      // بلا عقد صيانة تلقائي (يُتخطى إنشاء العقد للمبدئي حتى لو
+      // maintenanceIncluded)، وبلا فاتورة وبلا قيد يومية وبلا إيراد؛
+      // والإشعار لحاملي صلاحية الصرف فقط (لا حسابات ولا عقود، إذ لا
+      // فاتورة ولا عقد للمبدئي). الرفض يبقى متاحاً مع سبب كالمسند.
+      const isPreliminary = (quotation.kind ?? "assigned") === "preliminary";
       if (args.decision === "rejected" && !args.reason.trim()) {
         throw new Error("اكتب سبب رفض التعميد");
       }
@@ -3690,7 +3876,8 @@ export const Actions = {
         })
         .where(eq(schema.quotations.id, args.id));
       if (args.decision === "approved") {
-        if (quotation.maintenanceIncluded) {
+        // ق-ر02: لا عقد صيانة تلقائي للمبدئي — العقد من المسند فقط.
+        if (!isPreliminary && quotation.maintenanceIncluded) {
           const existing = await db
             .select()
             .from(schema.contracts)
@@ -3735,18 +3922,27 @@ export const Actions = {
             }
           }
         }
+        // ق-دمج-ر02 (اتحاد A+C — قرار الدمج): إشعار تعميد المبدئي
+        // يذهب للصرف والحسابات فقط (بلا عقود)، بالنص «بلا عقد وبلا
+        // فاتورة»؛ والمسند يُشعَر معه العقود أيضاً.
+        // ق-دمج-ر03 (قرار الدمج): العنوان موحد «تم تعميد عرض السعر»
+        // للمبدئي والمسند معاً (A+C ضد عنوان B المميز للمبدئي).
         const title = "تم تعميد عرض السعر";
-        const body = `عمّد المدير العام عرض السعر ${quotation.serial} — ابدأوا صرف المواد وتجهيز العقود`;
+        const body = isPreliminary
+          ? `عمّد المدير العام عرض السعر المبدئي ${quotation.serial} — ابدأوا صرف المواد (بلا عقد وبلا فاتورة)`
+          : `عمّد المدير العام عرض السعر ${quotation.serial} — ابدأوا صرف المواد وتجهيز العقود`;
         await notifyByPermission(db, "disbursement", title, body, caller.id);
         await notifyByPermission(db, "accounts", title, body, caller.id);
-        await notifyByPermission(db, "contracts", title, body, caller.id);
+        if (!isPreliminary) {
+          await notifyByPermission(db, "contracts", title, body, caller.id);
+        }
       }
       await audit(
         db,
         caller.id,
         caller.username,
         args.decision === "approved" ? "gm_approved" : "gm_rejected",
-        `${args.decision === "approved" ? "تعميد" : "رفض تعميد"} عرض السعر ${quotation.serial}${args.reason ? ` — ${args.reason}` : ""}`,
+        `${args.decision === "approved" ? "تعميد" : "رفض تعميد"} عرض السعر ${quotation.serial}${isPreliminary ? " (مبدئي — صرف مواد فقط، بلا عقد وبلا فاتورة)" : ""}${args.reason ? ` — ${args.reason}` : ""}`,
       );
       ctx.invalidateQueries();
       return { ok: true as const };
@@ -3853,10 +4049,10 @@ export const Actions = {
       if (quotation.status !== "gm_approved") {
         throw new Error("صرف المواد يكون بعد تعميد المدير العام وقبل الاعتماد المالي");
       }
-      // E-01 (دفاعي): المبدئي لا يُصرف له — حتى لو تسرّب تعميد.
-      if ((quotation.kind ?? "assigned") === "preliminary") {
-        throw new Error("لا صرف مواد لعرض سعر مبدئي — حوّله إلى عرض سعر كامل أولًا");
-      }
+      // v001.005-REV (ق-013 الجديد — ق-ر03): المبدئي المعمَّد يُصرف
+      // له — حركة كمية مخزون فقط بلا قيد قيمة (ق-014/P-01)؛ والصرف
+      // مقيد ببنود هذا العرض فقط (quotationItemId ينتمي للعرض).
+      const isPreliminary = (quotation.kind ?? "assigned") === "preliminary";
       const itemRows = await db
         .select()
         .from(schema.quotationItems)
@@ -3913,7 +4109,9 @@ export const Actions = {
           (l.id === args.quotationItemId ? 0 : 0);
         return sum >= l.qty;
       });
-      if (complete) {
+      // ق-ر03: إشعار «جاهز للاعتماد المالي» للمسند فقط — المبدئي
+      // بلا اعتماد مالي، فإشعاره إشارة فوترة كاذبة.
+      if (complete && !isPreliminary) {
         await notifyByPermission(
           db,
           "finance_approval",
@@ -4018,6 +4216,91 @@ export const Actions = {
         }
       }
       await audit(db, caller.id, caller.username, "material_return", `مرتجع ${args.qty} من «${line.name}» لعرض السعر ${quotation.serial} — تُخفَّض مديونية العميل`);
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  // v001.005-R02 (م-ر02/ق-ر09): مرتجع كمية فقط لمواد العرض المبدئي المعمَّد.
+  // العرض المبدئي بلا فاتورة وبلا قيد إيراد أصلاً، فلا يجوز أن يمرّ بمسار
+  // القيمة createReturn (قيد عكس إيراد غير موجود = تسرب محاسبي) — هذا
+  // المسار يعيد المخزون فقط: إدراج في mrg_material_returns نفسه (حتى تبقى
+  // كميات المرتجع في getQuotationDetail متسقة) + إعادة مخزون الكتالوج +
+  // تدقيق بفعل مميز. ممنوع إطلاقاً هنا: postJournal، فاتورة، اعتماد مالي.
+  createPreliminaryReturn: defineAction({
+    description:
+      "Returns disbursed materials for a GM-approved preliminary quotation, quantity only: restores catalog stock with no journal entry, no invoice and no financial approval (the preliminary quotation has no revenue entry to reverse).",
+    request: z.object({
+      token: tokenField,
+      quotationId: z.number().int().positive(),
+      quotationItemId: z.number().int().positive(),
+      qty: z.number().positive(),
+      note: z.string().max(500).default(""),
+    }),
+    response: okSchema,
+    handler: async (ctx, args): Promise<z.infer<typeof okSchema>> => {
+      const db = ctx.db;
+      const caller = await getAuth(ctx, args.token);
+      requirePerm(caller, "returns");
+      await ensureQuotationKindSchema(db);
+      const quoteRows = await db
+        .select()
+        .from(schema.quotations)
+        .where(eq(schema.quotations.id, args.quotationId));
+      const quotation = quoteRows[0];
+      if (!quotation) throw new Error("عرض السعر غير موجود");
+      if ((quotation.kind ?? "assigned") !== "preliminary") {
+        throw new Error("هذا المسار لعرض السعر المبدئي فقط — مرتجع العرض المسند عبر مرتجع المواد (مسار القيمة)");
+      }
+      if (quotation.status === "financially_approved") {
+        throw new Error("العرض المعتمد ماليًا مرتجعه عبر مسار القيمة (مرتجع المواد) لا عبر مرتجع الكمية");
+      }
+      if (quotation.status !== "gm_approved") {
+        throw new Error("مرتجع كمية المبدئي يكون بعد تعميد المدير العام فقط");
+      }
+      const itemRows = await db
+        .select()
+        .from(schema.quotationItems)
+        .where(eq(schema.quotationItems.id, args.quotationItemId));
+      const line = itemRows[0];
+      if (!line || line.quotationId !== args.quotationId) {
+        throw new Error("بند المادة غير موجود في هذا العرض");
+      }
+      const disbRows = await db
+        .select()
+        .from(schema.disbursements)
+        .where(eq(schema.disbursements.quotationItemId, args.quotationItemId));
+      const disbursed = disbRows.reduce((s, d) => s + d.qty, 0);
+      const returnRows = await db
+        .select()
+        .from(schema.materialReturns)
+        .where(eq(schema.materialReturns.quotationItemId, args.quotationItemId));
+      const returned = returnRows.reduce((s, r) => s + r.qty, 0);
+      if (args.qty > disbursed - returned) {
+        throw new Error(`الكمية تتجاوز المنصرف غير المرتجع (${disbursed - returned})`);
+      }
+      await db.insert(schema.materialReturns).values({
+        quotationId: args.quotationId,
+        quotationItemId: args.quotationItemId,
+        qty: args.qty,
+        note: args.note,
+        createdBy: caller.id,
+        createdByName: caller.fullName,
+      });
+      if (line.itemId) {
+        const catalogRows = await db
+          .select()
+          .from(schema.items)
+          .where(eq(schema.items.id, line.itemId));
+        const catalog = catalogRows[0];
+        if (catalog) {
+          await db
+            .update(schema.items)
+            .set({ stock: round2(catalog.stock + args.qty) })
+            .where(eq(schema.items.id, catalog.id));
+        }
+      }
+      await audit(db, caller.id, caller.username, "preliminary_material_return", `مرتجع كمية فقط — بلا قيد قيمة: ${args.qty} من «${line.name}» لعرض السعر المبدئي ${quotation.serial}`);
       ctx.invalidateQueries();
       return { ok: true as const };
     },
@@ -4160,7 +4443,7 @@ export const Actions = {
       }
       // E-01 (دفاعي): لا عقد من عرض مبدئي.
       if ((quotation.kind ?? "assigned") === "preliminary") {
-        throw new Error("لا يُجهَّز عقد من عرض سعر مبدئي — حوّله إلى عرض سعر كامل أولًا");
+        throw new Error("لا يُجهَّز عقد من عرض سعر مبدئي — العقد من العرض المسند الوحيد للمشروع");
       }
       // الفرع — إن اختير — يجب أن يتبع عميل مشروع العرض، وعنوانه يملأ
       // حقول العنوان الفارغة.
@@ -5185,6 +5468,8 @@ export const Actions = {
       }
       const { contract, project, client } = await getVisitContext(db, visit);
       if (!project) throw new Error("العقد بلا مشروع مسند");
+      await ensureQuotationKindSchema(db);
+      await ensureQuotationOriginSchema(db);
       const serial = await nextSerial(db, "Q", "Q", async (s) => {
         const used = await db
           .select()
@@ -5201,6 +5486,9 @@ export const Actions = {
           // E-02: عرض الزيارة عرض تشغيلي كامل صراحةً (لا ضمنياً)،
           // ويرث فرع عقد الزيارة إن وُجد.
           kind: "assigned",
+          // v001.005 (ق-010): عرض زيارة — مستثنى من حارس العرض
+          // الواحد ومن قفل المشروع المشتق (المشروع مقفل أصلاً بعرضه).
+          origin: "visit",
           branchId: contract?.branchId ?? null,
           status: "draft",
           taxRate: 15,
@@ -5287,11 +5575,17 @@ export const Actions = {
       if (quotation.status !== "gm_approved") {
         throw new Error("الاعتماد المالي يكون بعد تعميد المدير العام");
       }
-      // v001.004 (ق-001): دفاع إضافي — العرض المبدئي لا يصل هنا أصلًا
-      // (التعميد محظور عليه)، لكن إن وصل فلا فاتورة ولا قيود يومية له.
+      // ق-ر02 (محظور بلا مساس — اتحاد A+C): العرض المبدئي يُعمَّد
+      // الآن لصرف المواد فقط، لكنه لا يُعتمد مالياً ولا تُصدر له
+      // فاتورة ولا قيود يومية — الفاتورة من العرض المسند الوحيد
+      // للمشروع. (التعليق القديم «التعميد محظور عليه» صار باطلاً
+      // بالقرار الجديد.)
       if ((quotation.kind ?? "assigned") === "preliminary") {
-        throw new Error("العرض المبدئي لا يُعتمد ماليًا ولا تُصدر له فاتورة — حوّله إلى عرض سعر كامل أولًا");
+        throw new Error("العرض المبدئي لا يُعتمد ماليًا ولا تُصدر له فاتورة — الفاتورة من العرض المسند الوحيد للمشروع");
       }
+      // v001.005 (ق-009/F-01): لا اعتماد مالي لعرض بلا بنود — كان
+      // فحص اكتمال الصرف يمرّ فراغياً فيُصدر فاتورة بقيمة صفر.
+      await assertQuotationNotEmpty(db, args.quotationId);
       const lines = await db
         .select()
         .from(schema.quotationItems)
@@ -5425,7 +5719,7 @@ export const Actions = {
         const linkedQuote = qRows[0];
         if (!linkedQuote) throw new Error("عرض السعر غير موجود");
         if ((linkedQuote.kind ?? "assigned") === "preliminary") {
-          throw new Error("لا تُسجَّل دفعات على عرض سعر مبدئي — حوّله إلى عرض سعر كامل أولًا");
+          throw new Error("لا تُسجَّل دفعات على عرض سعر مبدئي — الدفعات على فاتورة العرض المسند الوحيد للمشروع");
         }
       }
       // Resolve the linked invoice (explicit, or via the quotation).
@@ -6702,6 +6996,10 @@ export const Actions = {
               break;
           }
         }
+        // v001.005 (بند 7، ق-003): مشروع «عدم الإسناد» بلا معاينة
+        // يُصنَّف في خط سير العروض (المرحلة 6) منذ تفعيل «عدم الإسناد»،
+        // حتى قبل إنشاء أي عرض سعر؛ ثم يتنقل مع عرضه حتى الفاتورة.
+        if (p.noAssignment) return 6;
         switch (p.status) {
           case "new":
             return 1;
@@ -6742,9 +7040,12 @@ export const Actions = {
           continue;
         }
         let stage = stageOf(p);
-        // Stage 9: GM-approved quotation whose materials are fully disbursed
-        // but not yet financially approved (invoice = stage 10).
-        if (q && q.status === "gm_approved") {
+        // Stage 9: GM-approved ASSIGNED quotation whose materials are
+        // fully disbursed but not yet financially approved (invoice =
+        // stage 10). v001.005-REV (ق-ر06): a preliminary never reaches
+        // financial approval, so a fully-disbursed preliminary must not
+        // be staged as "ready for financial approval".
+        if (q && q.status === "gm_approved" && (q.kind ?? "assigned") === "assigned") {
           const lines = allQuoteItems.filter((i) => i.quotationId === q.id);
           const complete =
             lines.length > 0 &&
@@ -6785,8 +7086,12 @@ export const Actions = {
         clientsCount: clientRows.length,
         projectsCount: projectRows.length,
         stageCounts,
+        // v001.005-REV (ق-ر06): بانتظار التعميد = كل عرض قبله العميل
+        // (مسند أو مبدئي) — المبدئي المقبول يُعمَّد الآن على شاشة
+        // التعميد (ق-013 الجديد)؛ أما بانتظار الاعتماد المالي فيبقى
+        // مسنداً فقط (المبدئي لا يُعتمد مالياً أبداً).
         pendingGm: quoteRows.filter(
-          (q) => q.status === "client_accepted" && (q.kind ?? "assigned") === "assigned",
+          (q) => q.status === "client_accepted",
         ).length,
         pendingFinancial: quoteRows.filter(
           (q) => q.status === "gm_approved" && (q.kind ?? "assigned") === "assigned",

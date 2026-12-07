@@ -137,7 +137,10 @@ export function FinanceApproval() {
     onSuccess: () => void qc.invalidateQueries(),
   });
 
-  const pending = (quotesQ.data?.quotations ?? []).filter((x) => x.status === "gm_approved");
+  // ق-ر02/ق-دمج-ر06 (اتحاد A+C): المبدئي المعمَّد يُصرف له فقط — لا
+  // اعتماد مالي ولا فاتورة له، فلا يظهر في قائمة بانتظار الاعتماد
+  // المالي (الخادم يرفضه أصلاً).
+  const pending = (quotesQ.data?.quotations ?? []).filter((x) => x.status === "gm_approved" && x.kind !== "preliminary");
   const balances = new Map(
     (trialQ.data?.rows ?? []).map((r) => [r.clientId, r.balance]),
   );
@@ -146,6 +149,9 @@ export function FinanceApproval() {
     <div className="space-y-6">
       <section>
         <h2 className="mb-3 text-lg font-bold">الاعتماد المالي — بانتظار اكتمال الصرف</h2>
+        <p className="mb-3 text-sm text-[var(--dim)]">
+          العروض المبدئية المعمّدة لا تظهر هنا — لا تُعتمد مالياً ولا تُصدر لها فاتورة؛ الفاتورة من العرض المسند الوحيد للمشروع.
+        </p>
         {pending.length === 0 && (
           <EmptyState text="لا توجد عروض بانتظار الاعتماد المالي" />
         )}

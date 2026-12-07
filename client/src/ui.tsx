@@ -113,6 +113,7 @@ export function Btn({
   type = "button",
   className = "",
   ariaLabel,
+  title,
 }: {
   children: ReactNode;
   onClick?: () => void;
@@ -121,6 +122,7 @@ export function Btn({
   type?: "button" | "submit";
   className?: string;
   ariaLabel?: string;
+  title?: string;
 }) {
   const styles: Record<string, string> = {
     navy: "bg-[var(--navy)] text-white hover:bg-[var(--navy-2)]",
@@ -133,6 +135,7 @@ export function Btn({
     <button
       type={type}
       aria-label={ariaLabel}
+      title={title}
       disabled={disabled}
       onClick={onClick}
       className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-sm transition disabled:cursor-not-allowed disabled:opacity-50 ${styles[variant]} ${className}`}

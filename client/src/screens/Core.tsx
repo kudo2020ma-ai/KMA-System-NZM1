@@ -7,8 +7,11 @@ CheckCircle2,
 ClipboardList,
 FileText,
 MapPin,
+Network,
 Phone,
 Plus,
+Printer,
+QrCode,
 Search,
 Send,
 Trash2,
@@ -24,6 +27,7 @@ import type { Actions } from "../../../server/src/actions";
 import { api, type ApiResponse } from "../api";
 import { CONTRACT_TYPES } from "../contractDoc";
 import {
+PROJECT_LOCKED_TEXT,
 PROJECT_STATUS,
 QUOTATION_STATUS,
 errMsg,
@@ -34,6 +38,7 @@ useDenied,
 waLink,
 type ScreenKey,
 } from "../lib";
+import { LocationQr } from "../qr";
 import {
 Badge,
 Btn,
@@ -732,6 +737,96 @@ export function ProjectMedia({
   );
 }
 
+// ================================================================ رمز QR لرابط الموقع (v001.005 — د-16)
+// يُولَّد لحظياً في المتصفح من الرابط ولا يُخزَّن كصورة أبداً — لا في
+// قاعدة البيانات ولا في ملف؛ تعديل الرابط يحدّث الباركود تلقائياً.
+function MapQr({ url, title, lines }: { url: string; title: string; lines: string[] }) {
+  // ق-م07: QR من A (qr.tsx — توليد لحظي SVG في المتصفح، لا يُخزَّن صورة
+  // أبداً) بدل توليد C بمكتبة qrcode؛ نفس مواضع العرض والعناوين من C.
+  return (
+    <LocationQr
+      url={url}
+      label={title}
+      sub={lines.filter(Boolean).join(" — ")}
+    />
+  );
+}
+
+// ================================================================ شجرة فروع العميل (v001.005 — د-18)
+// عميل ← فروعه مع عناوينها؛ قراءة فقط (التعديل من نموذج العميل).
+function ClientBranchesTreeModal({
+  client,
+  onClose,
+}: {
+  client: ClientRow;
+  onClose: () => void;
+}) {
+  const { token } = useSession();
+  const q = useQuery({
+    queryKey: ["branches", client.id],
+    queryFn: () => api.listBranches({ token, clientId: client.id }),
+  });
+  const branches = q.data?.branches ?? [];
+  return (
+    <Modal title={`شجرة الفروع — ${client.name}`} onClose={onClose}>
+      <div className="space-y-3 text-sm">
+        <div className="rounded-xl border border-[var(--gold)] bg-[var(--surface-alt)] p-3">
+          <div className="font-bold">
+            {client.name} <span className="font-mono text-[var(--dim)]" dir="ltr">{client.code}</span>
+          </div>
+          <div className="mt-1 text-xs leading-5 text-[var(--dim)]">
+            السجل التجاري: <span dir="ltr">{client.crNumber || "—"}</span>
+            {" — "}الرقم الضريبي: <span dir="ltr">{client.taxNumber || "—"}</span>
+          </div>
+          {client.address && <div className="mt-1 text-xs text-[var(--dim)]">عنوان العميل: {client.address}</div>}
+        </div>
+        {q.isLoading && <LoadingBox />}
+        {q.isError && <ErrorBox message={errMsg(q.error)} />}
+        {q.data && branches.length === 0 && (
+          <p className="text-[var(--dim)]">
+            لا توجد فروع لهذا العميل — عنوانه في بطاقته (بلا فروع).
+          </p>
+        )}
+        {branches.length > 0 && (
+          <ul className="space-y-2 border-r-2 border-[var(--gold)] pr-3">
+            {branches.map((b) => (
+              <li key={b.id} className="rounded-lg bg-[var(--surface-alt)] p-3">
+                <div className="font-bold">└─ {b.name}</div>
+                <div className="mt-1 text-xs leading-5 text-[var(--dim)]">
+                  {b.phone && (
+                    <>
+                      الجوال: <span dir="ltr">{b.phone}</span>
+                      <br />
+                    </>
+                  )}
+                  العنوان: {b.address || [b.city, b.district, b.street, b.buildingNumber].filter(Boolean).join("، ") || "—"}
+                  <br />
+                  السجل التجاري: <span dir="ltr">{client.crNumber || "—"}</span>
+                  {" — "}الرقم الضريبي: <span dir="ltr">{client.taxNumber || "—"}</span>
+                  {" "}(موروثان من العميل)
+                </div>
+                {b.locationUrl && (
+                  <a
+                    href={b.locationUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="mt-1 inline-flex items-center gap-1 text-xs font-bold text-[var(--navy)] underline dark:text-[var(--gold)]"
+                  >
+                    <MapPin size={13} /> فتح موقع الفرع على الخريطة
+                  </a>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+        <div className="flex justify-end">
+          <Btn variant="ghost" onClick={onClose}>إغلاق</Btn>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
 // ================================================================ clients
 export function Clients() {
   const { token } = useSession();
@@ -744,6 +839,7 @@ export function Clients() {
   const [clientModal, setClientModal] = useState<ClientRow | "new" | null>(null);
   const [confirmDel, setConfirmDel] = useState<ClientRow | null>(null);
   const [statementClient, setStatementClient] = useState<ClientRow | null>(null);
+  const [treeClient, setTreeClient] = useState<ClientRow | null>(null);
   const delClient = useMutation({
     mutationFn: async (id: number) => await api.deleteClient({ token, id }),
     onSuccess: () => {
@@ -818,6 +914,9 @@ export function Clients() {
                       <Btn variant="soft" onClick={() => setStatementClient(c)} ariaLabel="كشف حساب العميل">
                         <FileText size={15} /> كشف حساب
                       </Btn>
+                      <Btn variant="soft" onClick={() => setTreeClient(c)} ariaLabel="شجرة فروع العميل" title="عرض العميل وفروعه وعناوينها على هيئة شجرة">
+                        <Network size={15} /> شجرة الفروع
+                      </Btn>
                       <Btn
                         variant="soft"
                         onClick={() => setConfirmDel(c)}
@@ -843,6 +942,12 @@ export function Clients() {
         <ClientStatementModal
           client={statementClient}
           onClose={() => setStatementClient(null)}
+        />
+      )}
+      {treeClient && (
+        <ClientBranchesTreeModal
+          client={treeClient}
+          onClose={() => setTreeClient(null)}
         />
       )}
       {confirmDel && (
@@ -1231,6 +1336,9 @@ export function Projects({ go }: { go?: (s: ScreenKey) => void }) {
                       {p.noAssignment && (
                         <Badge tone="bg-violet-200 text-violet-900">بدون إسناد</Badge>
                       )}
+                      {p.hasQuotation && (
+                        <Badge tone="bg-red-200 text-red-900">مقيّد — له عرض سعر</Badge>
+                      )}
                     </div>
                     <div className="mt-1 text-sm text-[var(--dim)]">
                       العميل: {p.clientName}
@@ -1247,6 +1355,11 @@ export function Projects({ go }: { go?: (s: ScreenKey) => void }) {
                       </div>
                     )}
                     {p.description && <p className="mt-1 text-sm">{p.description}</p>}
+                    {p.hasQuotation && (
+                      <p className="mt-2 rounded-lg border border-red-300 bg-red-50 p-2 text-sm text-red-800 dark:bg-red-950 dark:text-red-200">
+                        {PROJECT_LOCKED_TEXT}
+                      </p>
+                    )}
                   </div>
                   <div className="flex flex-wrap gap-1.5">
                     <Btn variant="soft" onClick={() => setAssignFor(p)}>
@@ -1255,7 +1368,8 @@ export function Projects({ go }: { go?: (s: ScreenKey) => void }) {
                     {p.noAssignment ? (
                       <Btn
                         variant="soft"
-                        disabled={noAssignBusy === p.id}
+                        disabled={noAssignBusy === p.id || p.hasQuotation}
+                        title={p.hasQuotation ? PROJECT_LOCKED_TEXT : undefined}
                         onClick={() =>
                           setNoAssignment.mutate({ projectId: p.id, noAssignment: false })
                         }
@@ -1265,7 +1379,8 @@ export function Projects({ go }: { go?: (s: ScreenKey) => void }) {
                     ) : (
                       <Btn
                         variant="soft"
-                        disabled={noAssignBusy === p.id}
+                        disabled={noAssignBusy === p.id || p.hasQuotation}
+                        title={p.hasQuotation ? PROJECT_LOCKED_TEXT : undefined}
                         onClick={() =>
                           setNoAssignment.mutate({ projectId: p.id, noAssignment: true })
                         }
@@ -1276,7 +1391,12 @@ export function Projects({ go }: { go?: (s: ScreenKey) => void }) {
                     <Btn variant="soft" onClick={() => setMediaFor(p)}>
                       <Camera size={15} /> وسائط الموقع
                     </Btn>
-                    <Btn variant="soft" onClick={() => setProjectModal(p)}>
+                    <Btn
+                      variant="soft"
+                      onClick={() => setProjectModal(p)}
+                      disabled={p.hasQuotation}
+                      title={p.hasQuotation ? PROJECT_LOCKED_TEXT : undefined}
+                    >
                       تعديل
                     </Btn>
                     <Btn
@@ -1414,19 +1534,53 @@ export function Projects({ go }: { go?: (s: ScreenKey) => void }) {
 function ClientForm({ row, onClose }: { row: ClientRow | null; onClose: () => void }) {
   const { token } = useSession();
   const qc = useQueryClient();
+  // v001.005 (د-15 — البند أولاً): الشاشة أربع خانات فقط + زران؛ بلا
+  // حقول متسربة من النسخة القديمة (نوع العميل والبريد وعنوان العميل
+  // أُخفيت من النموذج — البيانات القديمة باقية في قاعدة البيانات
+  // ولا تُمسح، وتُرسل كما هي عند الحفظ).
   const [name, setName] = useState(row?.name ?? "");
-  const [clientType, setClientType] = useState<ClientType>(row?.clientType ?? "شركة");
-  const [phone, setPhone] = useState(row?.phone ?? "");
   const [crNumber, setCrNumber] = useState(row?.crNumber ?? "");
   const [taxNumber, setTaxNumber] = useState(row?.taxNumber ?? "");
-  const [email, setEmail] = useState(row?.email ?? "");
+  // محفوظان كما هما دون عرض (نسخة قديمة) — لا يُعرضان ولا يُعدَّلان هنا.
+  const [clientType] = useState<ClientType>(row?.clientType ?? "شركة");
+  const [email] = useState(row?.email ?? "");
+  // خانات العنوان (تظهر فقط عند «لا يوجد فروع» — بالترتيب المطلوب).
+  const [phone, setPhone] = useState(row?.phone ?? "");
   const [city, setCity] = useState(row?.city ?? "");
   const [district, setDistrict] = useState(row?.district ?? "");
   const [street, setStreet] = useState(row?.street ?? "");
   const [buildingNumber, setBuildingNumber] = useState(row?.buildingNumber ?? "");
   const [subNumber, setSubNumber] = useState(row?.subNumber ?? "");
   const [postalCode, setPostalCode] = useState(row?.postalCode ?? "");
+  const [locationUrl, setMapUrl] = useState(row?.locationUrl ?? "");
+  // اختيار الفروع: true = يوجد فروع، false = لا يوجد فروع، null = لم يختر بعد.
+  const [branchChoice, setBranchChoice] = useState<boolean | null>(null);
+  const [choiceResolved, setChoiceResolved] = useState(false);
+  // عميل جديد حُفظ للتو ويُضاف له فروع (تبقى النافذة مفتوحة بعد الحفظ).
+  const [createdRow, setCreatedRow] = useState<ClientRow | null>(null);
   const [error, setError] = useState("");
+  const effectiveRow = createdRow ?? row;
+  const branchesQ = useQuery({
+    queryKey: ["branches", effectiveRow?.id ?? 0],
+    queryFn: () => api.listBranches({ token, clientId: effectiveRow!.id }),
+    enabled: !!effectiveRow,
+  });
+  // القيمة الافتراضية للاختيار عند فتح عميل قائم: له فروع ← «يوجد فروع»؛
+  // عنوان مسجل بلا فروع ← «لا يوجد فروع»؛ بلا هذا ولا ذاك ← يختار المستخدم.
+  useEffect(() => {
+    if (!effectiveRow || choiceResolved || branchChoice !== null) return;
+    if (branchesQ.data) {
+      if (branchesQ.data.branches.length > 0) setBranchChoice(true);
+      else if (
+        effectiveRow.city ||
+        effectiveRow.district ||
+        effectiveRow.street ||
+        effectiveRow.locationUrl
+      )
+        setBranchChoice(false);
+      setChoiceResolved(true);
+    }
+  }, [branchesQ.data, effectiveRow, choiceResolved, branchChoice]);
   const save = useMutation({
     mutationFn: async () => {
       const payload = {
@@ -1443,13 +1597,42 @@ function ClientForm({ row, onClose }: { row: ClientRow | null; onClose: () => vo
         buildingNumber,
         subNumber,
         postalCode,
+        locationUrl: locationUrl.trim(),
       };
-      return row
-        ? await api.updateClient({ ...payload, id: row.id })
+      return effectiveRow
+        ? await api.updateClient({ ...payload, id: effectiveRow.id })
         : await api.createClient(payload);
     },
-    onSuccess: () => {
+    onSuccess: async (res) => {
       void qc.invalidateQueries();
+      if (!effectiveRow && branchChoice === true) {
+        // عميل جديد بفروع: ابقَ في النافذة ليُضاف فرعه الأول فوراً.
+        const id = (res as { id: number }).id;
+        setCreatedRow({
+          ...(row as unknown as ClientRow),
+          id,
+          code: `CL-${String(id).padStart(4, "0")}`,
+          name: name.trim(),
+          clientType,
+          phone,
+          crNumber,
+          taxNumber,
+          email,
+          city,
+          district,
+          street,
+          buildingNumber,
+          subNumber,
+          postalCode,
+          locationUrl: locationUrl.trim(),
+          address: "",
+          openingBalance: 0,
+          contractsCount: 0,
+          createdAt: new Date().toISOString(),
+        });
+        setChoiceResolved(false);
+        return;
+      }
       onClose();
     },
     onError: (e) => setError(errMsg(e)),
@@ -1460,64 +1643,114 @@ function ClientForm({ row, onClose }: { row: ClientRow | null; onClose: () => vo
       setError("اكتب اسم العميل");
       return;
     }
+    if (branchChoice === null) {
+      setError("اختر أولاً: هل للعميل فروع؟ اضغط «يوجد فروع» أو «لا يوجد فروع».");
+      return;
+    }
+    if (locationUrl.trim() && !/^https?:\/\//i.test(locationUrl.trim())) {
+      setError("رابط الموقع يجب أن يبدأ بـ https:// — انسخه من الخريطة كما هو.");
+      return;
+    }
     save.mutate();
   };
   return (
-    <Modal title={row ? "تعديل عميل" : "تسجيل عميل جديد"} onClose={onClose}>
+    <Modal title={effectiveRow ? "تعديل عميل" : "تسجيل عميل جديد"} onClose={onClose}>
       <form onSubmit={submit} className="space-y-3">
         <Field label="اسم العميل *">
           <input {...FIELDS.createClient.name} className={inputCls} value={name} onChange={(e) => setName(e.target.value)} />
         </Field>
         <div className="grid grid-cols-2 gap-3">
-          <Field label="نوع العميل">
-            <select
-              className={inputCls}
-              value={clientType}
-              onChange={(e) => setClientType(e.target.value as ClientType)}
-              aria-label="نوع العميل"
-            >
-              {CLIENT_TYPES.map((t) => (
-                <option key={t} value={t}>{t}</option>
-              ))}
-            </select>
-          </Field>
-          <Field label="رقم الجوال">
-            <input {...FIELDS.createClient.phone} className={inputCls} value={phone} onChange={(e) => setPhone(e.target.value)} dir="ltr" />
-          </Field>
-        </div>
-        <div className="grid grid-cols-2 gap-3">
+          <div>
+            <span className="mb-1 block text-sm font-medium text-[var(--dim)]">رقم العميل *</span>
+            <div className="rounded-lg bg-[var(--surface-alt)] px-3 py-2 font-mono font-bold" dir="ltr">
+              {effectiveRow ? effectiveRow.code : "يُمنح تلقائياً عند الحفظ"}
+            </div>
+            <p className="mt-1 text-xs text-[var(--dim)]">يُمنح تلقائياً عند الحفظ — متسلسل تلقائياً ولا يتكرر</p>
+          </div>
           <Field label="السجل التجاري">
             <input className={inputCls} value={crNumber} onChange={(e) => setCrNumber(e.target.value)} dir="ltr" />
           </Field>
-          <Field label="الرقم الضريبي">
-            <input {...FIELDS.createClient.taxNumber} className={inputCls} value={taxNumber} onChange={(e) => setTaxNumber(e.target.value)} dir="ltr" />
-          </Field>
         </div>
-        <Field label="البريد الإلكتروني">
-          <input className={inputCls} type="email" value={email} onChange={(e) => setEmail(e.target.value)} dir="ltr" />
+        <Field label="الرقم الضريبي">
+          <input {...FIELDS.createClient.taxNumber} className={inputCls} value={taxNumber} onChange={(e) => setTaxNumber(e.target.value)} dir="ltr" />
         </Field>
-        <div className="grid grid-cols-3 gap-3">
-          <Field label="المدينة">
-            <input className={inputCls} value={city} onChange={(e) => setCity(e.target.value)} />
-          </Field>
-          <Field label="الحي">
-            <input className={inputCls} value={district} onChange={(e) => setDistrict(e.target.value)} />
-          </Field>
-          <Field label="الشارع">
-            <input className={inputCls} value={street} onChange={(e) => setStreet(e.target.value)} />
-          </Field>
+        <p className="text-xs text-[var(--dim)]">
+          الحقول الإجبارية: اسم العميل ورقم العميل (يُمنح تلقائياً ومتسلسلاً).
+        </p>
+        <div>
+          <span className="mb-1 block text-sm font-medium text-[var(--dim)]">فروع العميل *</span>
+          <div className="flex gap-2">
+            <Btn
+              variant={branchChoice === true ? "gold" : "soft"}
+              className="flex-1"
+              onClick={() => setBranchChoice(true)}
+              ariaLabel="العميل له فروع"
+            >
+              يوجد فروع
+            </Btn>
+            <Btn
+              variant={branchChoice === false ? "gold" : "soft"}
+              className="flex-1"
+              onClick={() => setBranchChoice(false)}
+              ariaLabel="العميل بلا فروع"
+            >
+              لا يوجد فروع
+            </Btn>
+          </div>
         </div>
-        <div className="grid grid-cols-3 gap-3">
-          <Field label="رقم المبنى">
-            <input className={inputCls} value={buildingNumber} onChange={(e) => setBuildingNumber(e.target.value)} dir="ltr" />
-          </Field>
-          <Field label="الرقم الفرعي">
-            <input className={inputCls} value={subNumber} onChange={(e) => setSubNumber(e.target.value)} dir="ltr" />
-          </Field>
-          <Field label="رمز البريد">
-            <input className={inputCls} value={postalCode} onChange={(e) => setPostalCode(e.target.value)} dir="ltr" />
-          </Field>
-        </div>
+        {branchChoice === false && (
+          <div className="space-y-3 rounded-xl border border-[var(--border)] p-3">
+            <div className="text-sm font-bold">عنوان العميل</div>
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+              <Field label="المدينة">
+                <input className={inputCls} value={city} onChange={(e) => setCity(e.target.value)} />
+              </Field>
+              <Field label="الحي">
+                <input className={inputCls} value={district} onChange={(e) => setDistrict(e.target.value)} />
+              </Field>
+              <Field label="الشارع">
+                <input className={inputCls} value={street} onChange={(e) => setStreet(e.target.value)} />
+              </Field>
+            </div>
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+              <Field label="رقم المبنى">
+                <input className={inputCls} value={buildingNumber} onChange={(e) => setBuildingNumber(e.target.value)} dir="ltr" />
+              </Field>
+              <Field label="الرقم الفرعي">
+                <input className={inputCls} value={subNumber} onChange={(e) => setSubNumber(e.target.value)} dir="ltr" />
+              </Field>
+              <Field label="رمز البريد">
+                <input className={inputCls} value={postalCode} onChange={(e) => setPostalCode(e.target.value)} dir="ltr" />
+              </Field>
+            </div>
+            <Field label="رقم جوال العميل (للواتساب وإرسال عروض الأسعار)">
+              <input {...FIELDS.createClient.phone} className={inputCls} value={phone} onChange={(e) => setPhone(e.target.value)} dir="ltr" />
+            </Field>
+            <Field label="رابط موقع العميل (انسخ الرابط من الخريطة والصقه هنا)">
+              <input
+                className={inputCls}
+                value={locationUrl}
+                onChange={(e) => setMapUrl(e.target.value)}
+                dir="ltr"
+                placeholder="https://maps.app.goo.gl/…"
+              />
+            </Field>
+            <MapQr
+              url={locationUrl}
+              title={`موقع العميل — ${name.trim() || "عميل جديد"}`}
+              lines={[
+                name.trim(),
+                [city, district, street, buildingNumber].filter(Boolean).join("، "),
+              ].filter(Boolean)}
+            />
+          </div>
+        )}
+        {branchChoice === true && !effectiveRow && (
+          <p className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm dark:bg-amber-950">
+            احفظ العميل أولاً — ستبقى هذه النافذة مفتوحة بعد الحفظ لتضيف
+            فروعه فوراً.
+          </p>
+        )}
         {error && <ErrorBox message={error} />}
         <div className="flex justify-end gap-2 pt-1">
           <Btn variant="ghost" onClick={onClose}>إلغاء</Btn>
@@ -1529,10 +1762,32 @@ function ClientForm({ row, onClose }: { row: ClientRow | null; onClose: () => vo
           النموذج الداخلي فيصبح زر «حفظ الفرع» تابعاً لنموذج العميل الخارجي
           فيقدّمه تقديماً أصلياً (native GET) ويعيد تحميل التطبيق بلا إنشاء
           الفرع. هنا BranchForm نموذج مستقل شقيق لنموذج العميل، لا متداخل فيه. */}
-      {row && (
-        <div className="mt-3 rounded-xl border border-[var(--border)] p-3">
-          <ClientBranches client={row} />
-        </div>
+      {branchChoice === true && effectiveRow && (
+        <>
+          <div className="mt-3 space-y-3 rounded-xl border border-[var(--border)] p-3">
+            <div className="text-sm font-bold">موقع المقر الرئيسي</div>
+            <Field label="رابط موقع المقر الرئيسي (انسخ الرابط من الخريطة والصقه هنا)">
+              <input
+                className={inputCls}
+                value={locationUrl}
+                onChange={(e) => setMapUrl(e.target.value)}
+                dir="ltr"
+                placeholder="https://maps.app.goo.gl/…"
+              />
+            </Field>
+            <MapQr
+              url={locationUrl}
+              title={`موقع العميل — ${name.trim() || "عميل"}`}
+              lines={[
+                name.trim(),
+                [city, district, street, buildingNumber].filter(Boolean).join("، "),
+              ].filter(Boolean)}
+            />
+          </div>
+          <div className="mt-3 rounded-xl border border-[var(--border)] p-3">
+            <ClientBranches client={effectiveRow} />
+          </div>
+        </>
       )}
     </Modal>
   );
@@ -1548,7 +1803,11 @@ function ClientBranches({ client }: { client: ClientRow }) {
     queryKey: ["branches", client.id],
     queryFn: () => api.listBranches({ token, clientId: client.id }),
   });
-  const [form, setForm] = useState<BranchRow | "new" | null>(null);
+  const branches = q.data?.branches ?? [];
+  // v001.005 (د-15 — البند أولاً): قائمة منسدلة للفروع — اختيار فرع
+  // يفتح خاناته (اسمه وجواله وعنوانه ورابط موقعه)؛ «فرع جديد» يفتح
+  // نموذجاً فارغاً. القائمة نفسها تُظهر عدد الفروع.
+  const [selectedId, setSelectedId] = useState<number | "new" | null>(null);
   const [confirmDel, setConfirmDel] = useState<BranchRow | null>(null);
   const [delError, setDelError] = useState("");
   const delBranch = useMutation({
@@ -1556,6 +1815,7 @@ function ClientBranches({ client }: { client: ClientRow }) {
     onSuccess: () => {
       void qc.invalidateQueries();
       setConfirmDel(null);
+      setSelectedId(null);
       setDelError("");
     },
     onError: (e) => {
@@ -1563,55 +1823,73 @@ function ClientBranches({ client }: { client: ClientRow }) {
       setConfirmDel(null);
     },
   });
+  const selected =
+    selectedId === null || selectedId === "new"
+      ? null
+      : branches.find((b) => b.id === selectedId) ?? null;
   return (
     <div className="space-y-2">
       <div className="flex items-center justify-between gap-2">
-        <span className="text-sm font-bold">الفروع</span>
-        <Btn variant="gold" onClick={() => setForm("new")}>
+        <span className="text-sm font-bold">الفروع ({branches.length})</span>
+        <Btn variant="gold" onClick={() => setSelectedId("new")}>
           <Plus size={15} /> اضافه فرع جديد
         </Btn>
       </div>
-      <p className="text-xs text-[var(--dim)]">
+      <p className="text-xs leading-5 text-[var(--dim)]">
         الرقم الضريبي ({client.taxNumber || "—"}) والسجل التجاري (
         {client.crNumber || "—"}) موروثان من العميل — يُعرضان على كل فرع ولا
-        يُخزنان عليه.
+        يُخزنان عليه، ولا حقل إدخال لهما على الفرع.
       </p>
       {q.isLoading && <LoadingBox />}
       {q.isError && <ErrorBox message={errMsg(q.error)} />}
       {delError && <ErrorBox message={delError} />}
-      {q.data && q.data.branches.length === 0 && !form && (
-        <p className="text-sm text-[var(--dim)]">لا توجد فروع لهذا العميل بعد.</p>
+      {branches.length === 0 && selectedId !== "new" && (
+        <p className="text-sm text-[var(--dim)]">
+          لا توجد فروع لهذا العميل بعد — اضغط «اضافه فرع جديد».
+        </p>
       )}
-      <div className="space-y-2">
-        {(q.data?.branches ?? []).map((b) => (
-          <div
-            key={b.id}
-            className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--surface-alt)] px-3 py-2 text-sm"
-          >
-            <span>
-              <b>{b.name}</b>
-              {b.address && <span className="text-[var(--dim)]"> — {b.address}</span>}
-            </span>
-            <span className="flex gap-1">
-              <Btn variant="soft" onClick={() => setForm(b)} ariaLabel="تعديل الفرع">
-                تعديل
-              </Btn>
-              <Btn
-                variant="soft"
-                onClick={() => setConfirmDel(b)}
-                ariaLabel="حذف الفرع"
-              >
-                <Trash2 size={15} />
-              </Btn>
-            </span>
-          </div>
-        ))}
-      </div>
-      {form && (
+      <Field label="اختر فرعاً لعرض خاناته وتعديلها">
+        <select
+          className={inputCls}
+          value={selectedId ?? 0}
+          onChange={(e) => {
+            const v = e.target.value;
+            setSelectedId(v === "0" ? null : v === "new" ? "new" : Number(v));
+          }}
+          aria-label="قائمة الفروع"
+        >
+          <option value={0}>— اختر فرعاً… —</option>
+          {branches.map((b) => (
+            <option key={b.id} value={b.id}>
+              {b.name}
+              {b.city ? ` — ${b.city}` : ""}
+              {b.phone ? ` — ${b.phone}` : ""}
+            </option>
+          ))}
+          <option value="new">+ فرع جديد…</option>
+        </select>
+      </Field>
+      {selected && (
+        <div className="rounded-lg bg-[var(--surface-alt)] px-3 py-2 text-sm">
+          <b>{selected.name}</b>
+          {selected.address && <span className="text-[var(--dim)]"> — {selected.address}</span>}
+          <span className="mr-2">
+            <Btn
+              variant="soft"
+              onClick={() => setConfirmDel(selected)}
+              ariaLabel="حذف الفرع"
+            >
+              <Trash2 size={15} /> حذف الفرع
+            </Btn>
+          </span>
+        </div>
+      )}
+      {(selected || selectedId === "new") && (
         <BranchForm
+          key={selected ? `edit-${selected.id}` : "new"}
           client={client}
-          row={form === "new" ? null : form}
-          onClose={() => setForm(null)}
+          row={selected}
+          onClose={() => setSelectedId(null)}
         />
       )}
       {confirmDel && (
@@ -1641,18 +1919,22 @@ function BranchForm({
   const { token } = useSession();
   const qc = useQueryClient();
   const [name, setName] = useState(row?.name ?? "");
+  const [phone, setPhone] = useState(row?.phone ?? "");
   const [city, setCity] = useState(row?.city ?? "");
   const [district, setDistrict] = useState(row?.district ?? "");
   const [street, setStreet] = useState(row?.street ?? "");
   const [buildingNumber, setBuildingNumber] = useState(row?.buildingNumber ?? "");
   const [subNumber, setSubNumber] = useState(row?.subNumber ?? "");
   const [postalCode, setPostalCode] = useState(row?.postalCode ?? "");
+  const [locationUrl, setMapUrl] = useState(row?.locationUrl ?? "");
   const [error, setError] = useState("");
   const save = useMutation({
     mutationFn: async () => {
       const payload = {
         token,
         name: name.trim(),
+        phone,
+        locationUrl: locationUrl.trim(),
         city,
         district,
         street,
@@ -1676,6 +1958,10 @@ function BranchForm({
       setError("اكتب اسم الفرع");
       return;
     }
+    if (locationUrl.trim() && !/^https?:\/\//i.test(locationUrl.trim())) {
+      setError("رابط الموقع يجب أن يبدأ بـ https:// — انسخه من الخريطة كما هو.");
+      return;
+    }
     save.mutate();
   };
   return (
@@ -1685,7 +1971,7 @@ function BranchForm({
     >
       <div className="text-sm font-bold">{row ? "تعديل فرع" : "فرع جديد"}</div>
       <Field label="اسم الفرع *">
-        <input className={inputCls} value={name} onChange={(e) => setName(e.target.value)} placeholder="مثال: كافيه ديفني" />
+        <input className={inputCls} value={name} onChange={(e) => setName(e.target.value)} placeholder="اكتب اسم الفرع" />
       </Field>
       <div className="grid grid-cols-2 gap-3 text-sm">
         <div>
@@ -1697,7 +1983,10 @@ function BranchForm({
           <div className="rounded-lg bg-[var(--surface-alt)] px-3 py-2" dir="ltr">{client.crNumber || "—"}</div>
         </div>
       </div>
-      <div className="grid grid-cols-3 gap-3">
+      <Field label="رقم الجوال">
+        <input className={inputCls} value={phone} onChange={(e) => setPhone(e.target.value)} dir="ltr" />
+      </Field>
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
         <Field label="المدينة">
           <input className={inputCls} value={city} onChange={(e) => setCity(e.target.value)} />
         </Field>
@@ -1708,7 +1997,7 @@ function BranchForm({
           <input className={inputCls} value={street} onChange={(e) => setStreet(e.target.value)} />
         </Field>
       </div>
-      <div className="grid grid-cols-3 gap-3">
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
         <Field label="رقم المبنى">
           <input className={inputCls} value={buildingNumber} onChange={(e) => setBuildingNumber(e.target.value)} dir="ltr" />
         </Field>
@@ -1719,6 +2008,23 @@ function BranchForm({
           <input className={inputCls} value={postalCode} onChange={(e) => setPostalCode(e.target.value)} dir="ltr" />
         </Field>
       </div>
+      <Field label="رابط موقع الفرع (انسخ الرابط من الخريطة والصقه هنا)">
+        <input
+          className={inputCls}
+          value={locationUrl}
+          onChange={(e) => setMapUrl(e.target.value)}
+          dir="ltr"
+          placeholder="https://maps.app.goo.gl/…"
+        />
+      </Field>
+      <MapQr
+        url={locationUrl}
+        title={`موقع الفرع — ${name.trim() || "فرع جديد"} (${client.name})`}
+        lines={[
+          name.trim(),
+          [city, district, street, buildingNumber].filter(Boolean).join("، "),
+        ].filter(Boolean)}
+      />
       {error && <ErrorBox message={error} />}
       <div className="flex justify-end gap-2 pt-1">
         <Btn variant="ghost" onClick={onClose}>إلغاء</Btn>
@@ -2150,3 +2456,5 @@ export function MyTasks() {
     </div>
   );
 }
+
+

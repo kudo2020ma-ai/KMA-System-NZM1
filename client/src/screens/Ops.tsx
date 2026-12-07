@@ -73,12 +73,27 @@ export function Disbursement() {
   if (q.isLoading) return <LoadingBox />;
   if (q.isError) return <ErrorBox message={errMsg(q.error)} />;
   const list = (q.data?.quotations ?? []).filter((x) => x.status === "gm_approved");
+  // D-1 (v001.005، إصلاح صياغة فقط): المبدئي لا يصل للاعتماد المالي أبداً
+  // (الخادم يكتم إشعاره عمداً — ق-ر03/D-REV-1، وعدّاد «بانتظار الاعتماد
+  // المالي» في لوحة المتابعة مسندٌ فقط)، فلا يجوز أن يعد رأس الشاشة
+  // أو شارتها بما لن يحدث. الصياغة مشروطة بالنوع.
+  const hasAssigned = list.some((x) => x.kind !== "preliminary");
+  const hasPreliminary = list.some((x) => x.kind === "preliminary");
   return (
     <div className="space-y-4">
       <h2 className="text-lg font-bold">صرف المواد</h2>
       <p className="text-sm text-[var(--dim)]">
-        الصرف للعروض المعمّدة من المدير العام فقط. عند اكتمال صرف جميع البنود
-        يصل إشعار للاعتماد المالي لتسجيل المديونية على العميل.
+        الصرف للعروض المعمّدة من المدير العام فقط.{" "}
+        {hasAssigned && (
+          <>
+            عند اكتمال صرف جميع بنود العرض المسند يصل إشعار للاعتماد المالي
+            لتسجيل المديونية على العميل.
+          </>
+        )}
+        {hasAssigned && hasPreliminary && " "}
+        {hasPreliminary && (
+          <>العرض المبدئي يُصرف فقط — بلا اعتماد مالي وبلا فاتورة.</>
+        )}
       </p>
       {error && <ErrorBox message={error} />}
       {list.length === 0 && (
@@ -92,14 +107,20 @@ export function Disbursement() {
           <article key={row.id} className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <span className="font-mono font-bold">{row.serial}</span> — {row.clientName} — مشروع {row.projectSerial}
+                <span className="font-mono font-bold">{row.serial}</span>
+                {row.kind === "preliminary" && (
+                  <span className="mr-2 rounded-full bg-amber-200 px-2 py-0.5 text-xs font-bold text-amber-900">مبدئي</span>
+                )}
+                {" "}— {row.clientName} — مشروع {row.projectSerial}
                 <div className="mt-1 text-sm text-[var(--dim)]">
                   تقدم الصرف: {doneQty} من {totalQty}
                 </div>
               </div>
               {complete ? (
                 <Badge tone="bg-emerald-200 text-emerald-900">
-                  اكتمل الصرف — جاهز للاعتماد المالي ✓
+                  {row.kind === "preliminary"
+                    ? "اكتمل الصرف — بلا اعتماد مالي (عرض مبدئي) ✓"
+                    : "اكتمل الصرف — جاهز للاعتماد المالي ✓"}
                 </Badge>
               ) : (
                 <Badge tone="bg-amber-200 text-amber-900">صرف جزئي</Badge>
@@ -203,6 +224,15 @@ export function Returns() {
   const [qty, setQty] = useState("1");
   const [note, setNote] = useState("");
   const [error, setError] = useState("");
+  // R02 (ق-ر09): نموذج مرتجع الكمية للمبدئي المعمَّد — حالة مستقلة عن
+  // نموذج مرتجع القيمة للمسند، بصياغته الخاصة.
+  const [prelimForm, setPrelimForm] = useState<{
+    quotation: QuotationRow;
+    itemId: number;
+  } | null>(null);
+  const [prelimQty, setPrelimQty] = useState("1");
+  const [prelimNote, setPrelimNote] = useState("");
+  const [prelimError, setPrelimError] = useState("");
   const create = useMutation({
     mutationFn: async () =>
       await api.createReturn({
@@ -219,18 +249,44 @@ export function Returns() {
     },
     onError: (e) => setError(errMsg(e)),
   });
+  // R02 (ق-ر09): مرتجع كمية للمبدئي المعمَّد (بلا قيد قيمة وبلا فاتورة).
+  // الدمج: الاستدعاء المكتوب نوعياً api.createPreliminaryReturn (تنفيذ
+  // الفريق البرمجي A — الإجراء في Actions) بدل جسر (api as any) في نسخة C.
+  const createPrelim = useMutation({
+    mutationFn: async () =>
+      await api.createPreliminaryReturn({
+        token,
+        quotationId: prelimForm?.quotation.id ?? 0,
+        quotationItemId: prelimForm?.itemId ?? 0,
+        qty: Number(prelimQty) || 0,
+        note: prelimNote,
+      }),
+    onSuccess: () => {
+      void qc.invalidateQueries();
+      setPrelimForm(null);
+      setPrelimError("");
+    },
+    onError: (e) => setPrelimError(errMsg(e)),
+  });
 
   if (q.isLoading) return <LoadingBox />;
   if (q.isError) return <ErrorBox message={errMsg(q.error)} />;
   const list = (q.data?.quotations ?? []).filter(
     (x) => x.status === "financially_approved",
   );
+  // R02 (ق-ر09): المبدئي المعمَّد (gm_approved) يظهر هنا لمرتجع الكمية؛
+  // المسند المعتمد ماليًا يبقى في القائمة أعلاه لمرتجع القيمة.
+  const prelimList = (q.data?.quotations ?? []).filter(
+    (x) => x.status === "gm_approved" && x.kind === "preliminary",
+  );
   return (
     <div className="space-y-4">
       <h2 className="text-lg font-bold">مرتجع المواد</h2>
       <p className="text-sm text-[var(--dim)]">
-        المرتجع للعروض المعتمدة ماليًا فقط — تُخصم قيمته من مديونية العميل
+        للعرض المسند المعتمد ماليًا: تُخصم قيمة المرتجع من مديونية العميل
         ويعود الصنف إلى رصيد المخزون، ويظهر في العرض كصافٍ بعد المرتجع.
+        وللعرض المبدئي المعمَّد: مرتجع كمية فقط — يعيد المخزون بلا قيد
+        قيمة وبلا فاتورة.
       </p>
       {list.length === 0 && (
         <EmptyState text="لا توجد عروض معتمدة ماليًا يمكن إرجاع مواد منها" />
@@ -274,6 +330,72 @@ export function Returns() {
           <ReturnHistory quotationId={row.id} />
         </article>
       ))}
+      {/* R02 (ق-ر09): مرتجع كمية للمبدئي المعمَّد — بلا قيد قيمة وبلا فاتورة */}
+      <h3 className="pt-2 text-base font-bold">مرتجع كمية (بلا قيد قيمة)</h3>
+      <p className="text-sm text-[var(--dim)]">
+        للعرض المبدئي المعمَّد — يعيد المخزون فقط، بلا قيد قيمة وبلا فاتورة.
+      </p>
+      {prelimList.length === 0 && (
+        <EmptyState text="لا توجد عروض مبدئية معمَّدة يمكن إرجاع مواد منها" />
+      )}
+      {prelimList.map((row) => (
+        <article key={row.id} className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <span className="font-mono font-bold">{row.serial}</span>
+              <span className="mr-2 rounded-full bg-amber-200 px-2 py-0.5 text-xs font-bold text-amber-900">مبدئي</span>
+              {" "}— {row.clientName}
+            </div>
+          </div>
+          <div className="mt-3 space-y-2">
+            {row.items.map((i) => {
+              const returnable = i.disbursed - i.returned;
+              return (
+                <div key={i.id} className="flex flex-wrap items-center gap-2 rounded-lg bg-[var(--surface-alt)] px-3 py-2 text-sm">
+                  <span className="min-w-40 flex-1 font-medium">{i.name}</span>
+                  <span>منصرف {i.disbursed} — مرتجع {i.returned} — قابل للإرجاع {returnable}</span>
+                  {returnable > 0 && (
+                    <Btn
+                      variant="soft"
+                      onClick={() => {
+                        setPrelimForm({ quotation: row, itemId: i.id });
+                        setPrelimQty("1");
+                        setPrelimNote("");
+                        setPrelimError("");
+                      }}
+                    >
+                      <RotateCcw size={15} /> إرجاع
+                    </Btn>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+          <ReturnHistory quotationId={row.id} />
+        </article>
+      ))}
+      {prelimForm && (
+        <Modal title={`مرتجع كمية (بلا قيد قيمة) — عرض ${prelimForm.quotation.serial}`} onClose={() => setPrelimForm(null)}>
+          <div className="space-y-3">
+            <p className="text-sm text-[var(--dim)]">
+              يعيد المخزون فقط — بلا قيد قيمة وبلا فاتورة.
+            </p>
+            <Field label="الكمية المرجعة">
+              <input {...FIELDS.createPreliminaryReturn.qty} className={inputCls} type="number" value={prelimQty} onChange={(e) => setPrelimQty(e.target.value)} dir="ltr" />
+            </Field>
+            <Field label="ملاحظة">
+              <input {...FIELDS.createPreliminaryReturn.note} className={inputCls} value={prelimNote} onChange={(e) => setPrelimNote(e.target.value)} />
+            </Field>
+            {prelimError && <ErrorBox message={prelimError} />}
+            <div className="flex justify-end gap-2">
+              <Btn variant="ghost" onClick={() => setPrelimForm(null)}>إلغاء</Btn>
+              <Btn variant="gold" onClick={() => createPrelim.mutate()} disabled={createPrelim.isPending}>
+                تسجيل مرتجع الكمية
+              </Btn>
+            </div>
+          </div>
+        </Modal>
+      )}
       {form && (
         <Modal title={`إرجاع مادة — عرض ${form.quotation.serial}`} onClose={() => setForm(null)}>
           <div className="space-y-3">
@@ -471,8 +593,11 @@ export function Contracts() {
     onError: (e) => setError(errMsg(e)),
   });
 
+  // ق-013 المراجَع (2026-12-07): العقد من العرض المسند فقط — المبدئي
+  // المعمَّد يُصرف له ولا يُجهَّز منه عقد (حارس prepareContract باقٍ)،
+  // فلا يظهر في قائمة «عرض السعر المعمّد» هنا.
   const eligible = (quotesQ.data?.quotations ?? []).filter(
-    (x) => x.status === "gm_approved" || x.status === "financially_approved",
+    (x) => (x.status === "gm_approved" || x.status === "financially_approved") && x.kind !== "preliminary",
   );
   const selectedQuote = eligible.find((x) => x.id === quotationId);
   const selectedRep = repsQ.data?.reps.find((r) => r.id === repId);
@@ -965,6 +1090,7 @@ export function Contracts() {
                 ))}
               </select>
             </Field>
+            <p className="text-xs text-[var(--dim)]">العروض المبدئية المعمّدة لا تظهر هنا — لا يُجهَّز عقد من عرض مبدئي؛ العقد من العرض المسند الوحيد للمشروع.</p>
             {selectedQuote && (
               <Field label="الفرع (اختياري — بدونه يُستخدم عنوان العميل)">
                 <select

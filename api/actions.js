@@ -47,13 +47,12 @@ const ACTION_SCREENS = {
   createClient: ["projects", "clients"],
   updateClient: ["projects", "clients", "finance_approval", "accounts"],
   deleteClient: ["projects", "clients"],
-  // v001.004: الفروع بنفس صلاحية إدارة العملاء (لا صلاحية جديدة)؛
-  // التحويل لمبدئي/كامل بنفس صلاحية عروض الأسعار.
+  // v001.004: الفروع بنفس صلاحية إدارة العملاء (لا صلاحية جديدة).
+  // v001.005 (بند 9): أكشن التحويل إلى عرض سعر كامل أُلغي نهائياً — لا مسار له.
   listBranches: ["projects", "clients"],
   createBranch: ["projects", "clients"],
   updateBranch: ["projects", "clients"],
   deleteBranch: ["projects", "clients"],
-  convertQuotationToFull: ["quotations"],
   listProjects: ["projects", "quotations", "dashboard"],
   createProject: ["projects"],
   updateProject: ["projects"],
@@ -81,6 +80,10 @@ const ACTION_SCREENS = {
   getQuotationDetail: ["quotations", "approval", "disbursement", "returns", "finance_approval", "reports"],
   disburse: ["disbursement"],
   createReturn: ["returns"],
+  // R02 (ق-ر09): مرتجع الكمية للمبدئي المعمَّد بنفس صلاحية "returns" —
+  // لا صلاحية جديدة؛ يصل إليه أمين المخزن والمحاسب كـ createReturn
+  // (الافتراضيان: storekeeper وaccounts يملكان "returns").
+  createPreliminaryReturn: ["returns"],
   listContracts: ["contracts"],
   createContract: ["contracts"],
   updateContractStatus: ["contracts"],

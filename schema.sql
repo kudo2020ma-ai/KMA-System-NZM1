@@ -453,3 +453,29 @@ CREATE INDEX IF NOT EXISTS idx_mrg_invoices_branch ON mrg_invoices (branch_id);
 -- بـ'عقود صيانة' — فكانت تُولَّد زيارة واحدة فقط بدل 13. توحيد القيمة
 -- الافتراضية مع مفردات نوع العقد في createContract.
 ALTER TABLE mrg_contracts ALTER COLUMN type SET DEFAULT 'عقود صيانة';
+
+-- ============================================================ v001.005
+-- (1) العملاء والفروع: رابط الموقع من الخريطة (باركود) على العميل
+--   والفرع + جوال الفرع. حقول تشغيلية بحتة — لا تُنسخ إلى أي مستند
+--   صادر ولا أثر مالي لها؛ لقطة عنوان الفرع على الفاتورة (v001.004)
+--   تبقى كما هي ولا تمسّها إعادة هيكلة شاشة العملاء.
+-- (6) المراجعات الفارغة: لا تغيير مخطط — المراجعة تُنشأ بلا بنود
+--   وبإجمالي صفر (انظر createQuotationRevision).
+-- (7) قفل المشروع + العرض الواحد: لا عمود قفل جديد — القفل مُشتق
+--   من وجود أي عرض سعر للمشروع (انظر assertProjectEditable في
+--   server/src/actions.ts)؛ وعمود origin يميّز عرض المشروع الوحيد
+--   عن عرض الزيارة التشغيلي المستثنى من حارس العرض الواحد.
+-- (9) إلغاء التحويل: لا تغيير مخطط — أكشن التحويل إلى عرض سعر كامل
+--   صار حارس رفض دائم (انظر server/src/actions.ts).
+-- إضافية فقط — idempotent، لا تحذف ولا تغيّر أي بيانات قائمة.
+ALTER TABLE mrg_clients ADD COLUMN IF NOT EXISTS location_url TEXT NOT NULL DEFAULT '';
+ALTER TABLE mrg_client_branches ADD COLUMN IF NOT EXISTS phone TEXT NOT NULL DEFAULT '';
+ALTER TABLE mrg_client_branches ADD COLUMN IF NOT EXISTS location_url TEXT NOT NULL DEFAULT '';
+ALTER TABLE mrg_quotations ADD COLUMN IF NOT EXISTS origin TEXT NOT NULL DEFAULT 'project';
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'mrg_quotations_origin_check') THEN
+    ALTER TABLE mrg_quotations ADD CONSTRAINT mrg_quotations_origin_check CHECK (origin IN ('project', 'visit'));
+  END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS idx_mrg_quotations_project_origin ON mrg_quotations (project_id, origin);
